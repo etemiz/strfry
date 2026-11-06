@@ -1,5 +1,21 @@
 #include "RelayServer.h"
 #include "jsonParseUtils.h"
+#include <mutex>
+#include <unordered_map>
+
+// REQ flood protection - per-IP and global rate limiting for REQ/COUNT.
+// Config-gated: relay__maxReqPerIPPerDecaSec / relay__maxReqPerDecaSecGlobal (0 = disabled).
+// Per-IP caps distributed REQ churn; global cap sheds load during reconnect storms.
+namespace reqflood {
+    struct Window {
+        uint64_t windowStart = 0; // 10-second window index
+        uint64_t count = 0;
+    };
+
+    static std::mutex mtx;
+    static std::unordered_map<std::string, Window> perIP;
+    static Window global;
+}
 
 
 void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
@@ -47,11 +63,46 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             }
                         } else if (cmd == "REQ" || cmd == "COUNT") {
                             PROM_INC_CLIENT_MSG(cmd);
-                            if (cfg().relay__logging__dumpInReqs) LI << "[" << msg->connId << "] dumpInReq: " << msg->payload; 
+                            if (cfg().relay__logging__dumpInReqs) LI << "[" << msg->connId << "] dumpInReq: " << msg->payload;
 
                             std::string subIdStr;
 
                             try {
+                                // Rate-limit REQ/COUNT (per-IP and global), config-gated
+                                subIdStr = jsonGetString(arr[1], "subscription id was not a string");
+
+                                {
+                                    const uint64_t win = hoytech::curr_time_us() / 10'000'000; // 10s window index
+                                    std::lock_guard<std::mutex> lock(reqflood::mtx);
+
+                                    if (reqflood::global.windowStart != win) {
+                                        // prune per-IP windows unused for >60s, once per window rotation
+                                        for (auto it = reqflood::perIP.begin(); it != reqflood::perIP.end(); ) {
+                                            if (win - it->second.windowStart > 6) it = reqflood::perIP.erase(it);
+                                            else ++it;
+                                        }
+                                        reqflood::global.windowStart = win;
+                                        reqflood::global.count = 0;
+                                    }
+                                    reqflood::global.count++;
+
+                                    auto &w = reqflood::perIP[msg->ipAddr];
+                                    if (w.windowStart != win) { w.windowStart = win; w.count = 0; }
+                                    w.count++;
+
+                                    if (cfg().relay__maxReqPerIPPerDecaSec > 0 && w.count > cfg().relay__maxReqPerIPPerDecaSec) {
+                                        sendClosedError(msg->connId, subIdStr, "rate-limited: too many requests, slow down");
+                                        LI << "REQ per-IP rate-limit: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " count=" << w.count;
+                                        continue;
+                                    }
+
+                                    if (cfg().relay__maxReqPerDecaSecGlobal > 0 && reqflood::global.count > cfg().relay__maxReqPerDecaSecGlobal) {
+                                        sendClosedError(msg->connId, subIdStr, "rate-limited: server busy, retry later");
+                                        LI << "REQ global load-shed: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " global=" << reqflood::global.count;
+                                        continue;
+                                    }
+                                }
+
                                 ingesterProcessReq(txn, rsctx, msg->connId, arr, cmd == "COUNT", subIdStr);
                             } catch (std::exception &e) {
                                 if (subIdStr.size()) sendClosedError(msg->connId, subIdStr, std::string("bad req: ") + e.what());

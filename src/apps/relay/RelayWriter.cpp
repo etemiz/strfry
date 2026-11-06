@@ -2,6 +2,14 @@
 
 #include "PluginEventSifter.h"
 
+#include <chrono>
+
+
+namespace {
+constexpr std::size_t kWriteFlushMaxEvents = 500;
+constexpr auto kWriteFlushInterval = std::chrono::milliseconds(200);
+}
+
 
 void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
     PluginEventSifter writePolicyPlugin;
@@ -35,6 +43,66 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
         // Prepare messages
 
         std::vector<EventToWrite> newEvents;
+        auto lastFlush = std::chrono::steady_clock::now();
+
+        auto flushEvents = [&]() {
+            if (newEvents.empty()) return;
+
+            // Do write
+
+            try {
+                auto txn = env.txn_rw();
+                writeEvents(txn, neFilterCache, newEvents);
+                txn.commit();
+            } catch (std::exception &e) {
+                LE << "Error writing " << newEvents.size() << " events: " << e.what();
+
+                for (auto &newEvent : newEvents) {
+                    PackedEventView packed(newEvent.packedStr);
+                    auto eventIdHex = to_hex(packed.id());
+                    MsgWriter::AddEvent *addEventMsg = static_cast<MsgWriter::AddEvent*>(newEvent.userData);
+
+                    std::string message = "Write error: ";
+                    message += e.what();
+
+                    sendOKResponse(addEventMsg->connId, eventIdHex, false, message);
+                }
+
+                newEvents.clear();
+                return;
+            }
+
+            // Log
+
+            for (auto &newEvent : newEvents) {
+                PackedEventView packed(newEvent.packedStr);
+                auto eventIdHex = to_hex(packed.id());
+                std::string message;
+                bool written = false;
+
+                if (newEvent.status == EventWriteStatus::Written) {
+                    LI << "Inserted event. id=" << eventIdHex << " levId=" << newEvent.levId;
+                    written = true;
+                } else if (newEvent.status == EventWriteStatus::Duplicate) {
+                    message = "duplicate: have this event";
+                    written = true;
+                } else if (newEvent.status == EventWriteStatus::Replaced) {
+                    message = "replaced: have newer event";
+                } else if (newEvent.status == EventWriteStatus::Deleted) {
+                    message = "deleted: user requested deletion";
+                }
+
+                if (newEvent.status != EventWriteStatus::Written) {
+                    LI << "Rejected event. " << message << ", id=" << eventIdHex;
+                }
+
+                MsgWriter::AddEvent *addEventMsg = static_cast<MsgWriter::AddEvent*>(newEvent.userData);
+
+                sendOKResponse(addEventMsg->connId, eventIdHex, written, message);
+            }
+
+            newEvents.clear();
+        };
 
         for (auto &newMsg : newMsgs) {
             if (auto msg = std::get_if<MsgWriter::AddEvent>(&newMsg.msg)) {
@@ -49,65 +117,21 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                     PackedEventView packed(msg->packedStr);
                     auto eventIdHex = to_hex(packed.id());
 
-                    if (okMsg.size()) LI << "[" << msg->connId << "] write policy blocked event " << eventIdHex << ": " << okMsg;
+                    if (okMsg.size()) LI << "[" << msg->connId << "] write policy blocked event " << eventIdHex << " ip=" << renderIP(msg->ipAddr) << ": " << okMsg;
 
                     sendOKResponse(msg->connId, eventIdHex, res == PluginEventSifterResult::ShadowReject, okMsg);
+                }
+
+                if (!newEvents.empty()) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (newEvents.size() >= kWriteFlushMaxEvents || now - lastFlush >= kWriteFlushInterval) {
+                        flushEvents();
+                        lastFlush = now;
+                    }
                 }
             }
         }
 
-        if (!newEvents.size()) continue;
-
-        // Do write
-
-        try {
-            auto txn = env.txn_rw();
-            writeEvents(txn, neFilterCache, newEvents);
-            txn.commit();
-        } catch (std::exception &e) {
-            LE << "Error writing " << newEvents.size() << " events: " << e.what();
-
-            for (auto &newEvent : newEvents) {
-                PackedEventView packed(newEvent.packedStr);
-                auto eventIdHex = to_hex(packed.id());
-                MsgWriter::AddEvent *addEventMsg = static_cast<MsgWriter::AddEvent*>(newEvent.userData);
-
-                std::string message = "Write error: ";
-                message += e.what();
-
-                sendOKResponse(addEventMsg->connId, eventIdHex, false, message);
-            }
-
-            continue;
-        }
-
-        // Log
-
-        for (auto &newEvent : newEvents) {
-            PackedEventView packed(newEvent.packedStr);
-            auto eventIdHex = to_hex(packed.id());
-            std::string message;
-            bool written = false;
-
-            if (newEvent.status == EventWriteStatus::Written) {
-                LI << "Inserted event. id=" << eventIdHex << " levId=" << newEvent.levId;
-                written = true;
-            } else if (newEvent.status == EventWriteStatus::Duplicate) {
-                message = "duplicate: have this event";
-                written = true;
-            } else if (newEvent.status == EventWriteStatus::Replaced) {
-                message = "replaced: have newer event";
-            } else if (newEvent.status == EventWriteStatus::Deleted) {
-                message = "deleted: user requested deletion";
-            }
-
-            if (newEvent.status != EventWriteStatus::Written) {
-                LI << "Rejected event. " << message << ", id=" << eventIdHex;
-            }
-
-            MsgWriter::AddEvent *addEventMsg = static_cast<MsgWriter::AddEvent*>(newEvent.userData);
-
-            sendOKResponse(addEventMsg->connId, eventIdHex, written, message);
-        }
+        flushEvents();
     }
 }
