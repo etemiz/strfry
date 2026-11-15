@@ -85,6 +85,12 @@ config:
   - name: relay__maxReqPerDecaSecGlobal
     desc: "Global max REQ/COUNT messages per 10 second window, load shedding for reconnect storms (0 = disabled)"
     default: 0
+  - name: relay__maxEventPerIPPerDecaSec
+    desc: "Max EVENT messages per source IP per 10 second window before rate-limited (0 = disabled). Sheds a distributed write flood before the single writer thread."
+    default: 0
+  - name: relay__maxEventPerDecaSecGlobal
+    desc: "Global max EVENT messages per 10 second window, write-path load shedding (0 = disabled)"
+    default: 0
 
   - name: relay__writePolicy__plugin
     desc: "If non-empty, path to an executable script that implements the writePolicy plugin logic"

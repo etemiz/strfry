@@ -1,5 +1,7 @@
 #include "RelayServer.h"
 #include "jsonParseUtils.h"
+#include <chrono>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 
@@ -17,6 +19,51 @@ namespace reqflood {
     static Window global;
 }
 
+// EVENT flood protection - per-IP and global rate limiting for
+// EVENT before it reaches the single writer thread (which calls the write
+// policy plugin synchronously per event). A distributed low-and-slow write
+// swarm can saturate that writer while staying under the policy's per-IP
+// quotas; shedding here keeps the relay responsive. Config-gated:
+// relay__maxEventPerIPPerDecaSec / relay__maxEventPerDecaSecGlobal (0 = off).
+namespace eventflood {
+    struct Window {
+        uint64_t windowStart = 0;
+        uint64_t count = 0;
+    };
+
+    static std::mutex mtx;
+    static std::unordered_map<std::string, Window> perIP;
+    static Window global;
+
+    static std::string idOf(const tao::json::value &v) {
+        try {
+            if (v.is_object()) {
+                const auto &o = v.get_object();
+                auto it = o.find("id");
+                if (it != o.end() && it->second.is_string()) return it->second.get_string();
+            }
+        } catch (...) {}
+        return "?";
+    }
+
+    // Local-only sources (health-check probes connect straight to 127.0.0.1)
+    // must never be shed by the global window, or the probe would fail even
+    // when the writer is healthy. Reverse proxies supply real client IPs, so
+    // remote clients are never loopback here.
+    static bool isLoopbackIP(const std::string &ip) {
+        if (ip.size() == 4) return (unsigned char)ip[0] == 127;
+        if (ip.size() == 16) {
+            bool zeroPrefix = true;
+            for (int i = 0; i < 15; i++) if (ip[i] != 0) { zeroPrefix = false; break; }
+            if (zeroPrefix && ip[15] == 1) return true; // ::1
+            // v4-mapped ::ffff:a.b.c.d (uWS often reports loopback this way)
+            static const unsigned char pre[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+            if (memcmp(ip.data(), pre, 12) == 0 && (unsigned char)ip[12] == 127) return true;
+        }
+        return false;
+    }
+}
+
 
 void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
     RelayServerCtx rsctx;
@@ -27,6 +74,18 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
         auto txn = env.txn_ro();
 
         std::vector<MsgWriter> writerMsgs;
+
+        // Dispatch accepted events to the writer incrementally.
+        // pop_all() can return a huge flood batch whose parsing takes tens of
+        // seconds; dispatching only after the loop starves the writer and makes
+        // fresh client EVENTs wait behind the whole batch.
+        auto lastWriterDispatch = std::chrono::steady_clock::now();
+        auto flushWriterMsgs = [&]() {
+            if (writerMsgs.empty()) return;
+            tpWriter.dispatchMulti(0, writerMsgs);
+            writerMsgs.clear();
+            lastWriterDispatch = std::chrono::steady_clock::now();
+        };
 
         for (auto &newMsg : newMsgs) {
             if (auto msg = std::get_if<MsgIngester::ClientMessage>(&newMsg.msg)) {
@@ -44,6 +103,41 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                         if (cmd == "EVENT") {
                             PROM_INC_CLIENT_MSG(cmd);
                             if (cfg().relay__logging__dumpInEvents) LI << "[" << msg->connId << "] dumpInEvent: " << msg->payload; 
+
+                            // Shed EVENTs at ingress before the writer/plugin path.
+                            {
+                                const bool ipCap = cfg().relay__maxEventPerIPPerDecaSec > 0;
+                                const bool glCap = cfg().relay__maxEventPerDecaSecGlobal > 0;
+                                if ((ipCap || glCap) && !eventflood::isLoopbackIP(msg->ipAddr)) {
+                                    bool limited = false;
+                                    std::string lmsg;
+                                    const uint64_t win = hoytech::curr_time_us() / 10'000'000;
+                                    {
+                                        std::lock_guard<std::mutex> lock(eventflood::mtx);
+                                        if (eventflood::global.windowStart != win) {
+                                            for (auto it = eventflood::perIP.begin(); it != eventflood::perIP.end(); ) {
+                                                if (win - it->second.windowStart > 6) it = eventflood::perIP.erase(it);
+                                                else ++it;
+                                            }
+                                            eventflood::global.windowStart = win;
+                                            eventflood::global.count = 0;
+                                        }
+                                        eventflood::global.count++;
+                                        auto &w = eventflood::perIP[msg->ipAddr];
+                                        if (w.windowStart != win) { w.windowStart = win; w.count = 0; }
+                                        w.count++;
+                                        if (ipCap && w.count > (uint64_t)cfg().relay__maxEventPerIPPerDecaSec) {
+                                            limited = true; lmsg = "rate-limited: too many events, slow down";
+                                        } else if (glCap && eventflood::global.count > (uint64_t)cfg().relay__maxEventPerDecaSecGlobal) {
+                                            limited = true; lmsg = "rate-limited: server busy, retry later";
+                                        }
+                                    }
+                                    if (limited) {
+                                        sendOKResponse(msg->connId, eventflood::idOf(arr[1]), false, lmsg);
+                                        continue;
+                                    }
+                                }
+                            }
 
                             try {
                                 ingesterProcessEvent(txn, rsctx, msg->connId, msg->ipAddr, arr[1], writerMsgs);
@@ -147,11 +241,13 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                 tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::CloseConn{connId}});
                 tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::CloseConn{connId}});
             }
+
+            if (writerMsgs.size() >= 200 || std::chrono::steady_clock::now() - lastWriterDispatch >= std::chrono::milliseconds(50)) {
+                flushWriterMsgs();
+            }
         }
 
-        if (writerMsgs.size()) {
-            tpWriter.dispatchMulti(0, writerMsgs);
-        }
+        flushWriterMsgs();
     }
 }
 

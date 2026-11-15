@@ -5,6 +5,69 @@
 #include "Favicon.h"
 #include "Bech32Utils.h"
 
+#include <mutex>
+#include <unordered_map>
+#include <cstring>
+
+// Cheap raw EVENT ingress shedding. A distributed write swarm
+// sends huge EVENT frames; parsing them all in the ingester makes pop_all()
+// batches take tens of seconds, so fresh (legit) EVENTs wait behind them even
+// though the writer is fine. Drop over-limit EVENTs here, before JSON parse and
+// before dispatch, keeping ingester batches small. Only messages whose first
+// non-space bytes are `["EVENT"` are counted; REQ/CLOSE/etc are untouched.
+namespace wseventflood {
+    struct Window { uint64_t windowStart = 0; uint64_t count = 0; };
+    static std::mutex mtx;
+    static std::unordered_map<std::string, Window> perIP;
+    static Window global;
+
+    static bool isLoopbackIP(const std::string &ip) {
+        if (ip.size() == 4) return (unsigned char)ip[0] == 127;
+        if (ip.size() == 16) {
+            bool zeroPrefix = true;
+            for (int i = 0; i < 15; i++) if (ip[i] != 0) { zeroPrefix = false; break; }
+            if (zeroPrefix && ip[15] == 1) return true; // ::1
+            // v4-mapped ::ffff:a.b.c.d (uWS often reports loopback this way)
+            static const unsigned char pre[12] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff};
+            if (memcmp(ip.data(), pre, 12) == 0 && (unsigned char)ip[12] == 127) return true;
+        }
+        return false;
+    }
+
+    // returns true if this EVENT should be shed.
+    static bool shed(const std::string &ip) {
+        const bool ipCap = cfg().relay__maxEventPerIPPerDecaSec > 0;
+        const bool glCap = cfg().relay__maxEventPerDecaSecGlobal > 0;
+        if (!ipCap && !glCap) return false;
+        if (isLoopbackIP(ip)) return false; // local health checks
+        const uint64_t win = hoytech::curr_time_us() / 10'000'000;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (global.windowStart != win) {
+            for (auto it = perIP.begin(); it != perIP.end(); ) {
+                if (win - it->second.windowStart > 6) it = perIP.erase(it);
+                else ++it;
+            }
+            global.windowStart = win;
+            global.count = 0;
+        }
+        global.count++;
+        auto &w = perIP[ip];
+        if (w.windowStart != win) { w.windowStart = win; w.count = 0; }
+        w.count++;
+        if (ipCap && w.count > (uint64_t)cfg().relay__maxEventPerIPPerDecaSec) return true;
+        if (glCap && global.count > (uint64_t)cfg().relay__maxEventPerDecaSecGlobal) return true;
+        return false;
+    }
+}
+
+static bool looksLikeEventMessage(const char *m, size_t len) {
+    size_t i = 0;
+    while (i < len && (m[i] == ' ' || m[i] == '\t' || m[i] == '\r' || m[i] == '\n')) i++;
+    static const char prefix[] = "[\"EVENT\"";
+    if (len - i < sizeof(prefix) - 1) return false;
+    return memcmp(m + i, prefix, sizeof(prefix) - 1) == 0;
+}
+
 
 
 static std::string preGenerateHttpResponse(const std::string &contentType, const std::string &content, const std::string &extraHeaders = "") {
@@ -317,6 +380,8 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
 
         c.stats.bytesDown += length;
         c.stats.bytesDownCompressed += compressedSize;
+
+        if (looksLikeEventMessage(message, length) && wseventflood::shed(c.ipAddr)) return;
 
         tpIngester.dispatch(c.connId, MsgIngester{MsgIngester::ClientMessage{c.connId, c.ipAddr, std::string(message, length)}});
     });
