@@ -3,6 +3,7 @@
 #include "golpe.h"
 
 #include "Subscription.h"
+#include "EphemeralStore.h"
 #include "filters.h"
 #include "events.h"
 
@@ -281,6 +282,15 @@ struct DBScan : NonCopyable {
 
 
 struct DBQuery : NonCopyable {
+    using EventCallback = std::function<void(const Subscription &, uint64_t)>;
+    using EphemeralEventCallback = std::function<void(const Subscription &, const EphemeralStore::EntryPtr &)>;
+
+    struct PersistentCandidate {
+        uint64_t levId;
+        uint64_t createdAt;
+        std::string id;
+    };
+
     Subscription sub;
 
     std::unique_ptr<DBScan> scanner;
@@ -288,6 +298,10 @@ struct DBQuery : NonCopyable {
     bool dead = false; // external flag
     flat_hash_set<uint64_t> sentEventsFull;
     flat_hash_set<uint64_t> sentEventsCurr;
+    flat_hash_set<std::string> sentEventIdsFull;
+    flat_hash_set<std::string> sentEventIdsCurr;
+    std::vector<PersistentCandidate> persistentCandidates;
+    flat_hash_set<std::string> persistentCandidateIds;
     uint64_t lastWorkChecked = 0;
 
     uint64_t currScanTime = 0;
@@ -298,35 +312,124 @@ struct DBQuery : NonCopyable {
     DBQuery(Subscription &sub) : sub(std::move(sub)) {}
     DBQuery(const tao::json::value &filter, uint64_t maxLimit = MAX_U64) : sub(Subscription(1, ".", NostrFilterGroup::unwrapped(filter, maxLimit))) {}
 
+    uint64_t sentCount() const {
+        return sentEventsFull.size() + sentEventIdsFull.size();
+    }
+
     // If scan is complete, returns true
-    bool process(lmdb::txn &txn, const std::function<void(const Subscription &, uint64_t)> &cb, uint64_t timeBudgetMicroseconds = MAX_U64, bool logMetrics = false) {
+    bool process(lmdb::txn &txn, const EventCallback &cb, uint64_t timeBudgetMicroseconds = MAX_U64, bool logMetrics = false) {
+        return processImpl<false>(txn, cb, timeBudgetMicroseconds, logMetrics, nullptr, {});
+    }
+
+    bool processEphemeral(lmdb::txn &txn, const EventCallback &cb, EphemeralStore &store, const EphemeralEventCallback &ephemeralCb,
+                          uint64_t timeBudgetMicroseconds = MAX_U64, bool logMetrics = false) {
+        return processImpl<true>(txn, cb, timeBudgetMicroseconds, logMetrics, &store, ephemeralCb);
+    }
+
+  private:
+    template<bool ephemeral>
+    bool processImpl(lmdb::txn &txn, const EventCallback &cb, uint64_t timeBudgetMicroseconds, bool logMetrics,
+                     EphemeralStore *ephemeralStore, const EphemeralEventCallback &ephemeralCb) {
+        (void)ephemeralStore; // QueryPin owns the RAM snapshot used by this path.
+        if constexpr (ephemeral) {
+            if (!sub.ephemeralPin) throw herr("missing ephemeral query pin");
+        }
+
         while (filterGroupIndex < sub.filterGroup.size()) {
             const auto &f = sub.filterGroup.filters[filterGroupIndex];
 
             if (!scanner) scanner = std::make_unique<DBScan>(f);
 
             uint64_t startTime = hoytech::curr_time_us();
+            bool complete;
+            bool prunedStale;
 
-            bool complete = scanner->scan(txn, [&](uint64_t levId){
-                if (f.limit == 0) return true;
+            do {
+                complete = scanner->scan(txn, [&](uint64_t levId){
+                    if (f.limit == 0) return true;
 
-                // If this event came in after our query began, don't send it. It will be sent after the EOSE.
-                if (levId > sub.latestEventId) return false;
+                    // If this event came in after our query began, don't send it. It will be sent after the EOSE.
+                    if (levId > sub.latestEventId) return false;
 
-                if (sentEventsFull.find(levId) == sentEventsFull.end()) {
-                    sentEventsFull.insert(levId);
-                    cb(sub, levId);
+                    if constexpr (ephemeral) {
+                        auto view = env.lookup_Event(txn, levId);
+                        if (!view) return false;
+
+                        PackedEventView packed(view->buf);
+                        std::string id(packed.id());
+                        if (!persistentCandidateIds.insert(id).second) return false;
+
+                        persistentCandidates.push_back({levId, packed.created_at(), std::move(id)});
+                        return persistentCandidates.size() >= f.limit;
+                    } else {
+                        if (sentEventsFull.find(levId) == sentEventsFull.end()) {
+                            sentEventsFull.insert(levId);
+                            cb(sub, levId);
+                        }
+
+                        sentEventsCurr.insert(levId);
+                        return sentEventsCurr.size() >= f.limit;
+                    }
+                }, [&](uint64_t approxWork){
+                    if (approxWork > lastWorkChecked + 2'000) {
+                        lastWorkChecked = approxWork;
+                        return hoytech::curr_time_us() - startTime > timeBudgetMicroseconds;
+                    }
+                    return false;
+                });
+
+                prunedStale = false;
+                if constexpr (ephemeral) {
+                    if (complete) {
+                        const size_t before = persistentCandidates.size();
+                        persistentCandidates.erase(std::remove_if(persistentCandidates.begin(), persistentCandidates.end(), [&](const auto &candidate){
+                            std::string_view payload;
+                            return !env.dbi_EventPayload.get(txn, lmdb::to_sv<uint64_t>(candidate.levId), payload);
+                        }), persistentCandidates.end());
+
+                        if (persistentCandidates.size() != before) {
+                            persistentCandidateIds.clear();
+                            for (const auto &candidate : persistentCandidates) persistentCandidateIds.insert(candidate.id);
+                            prunedStale = persistentCandidates.size() < f.limit;
+                            if (prunedStale) complete = false; // resume scan to backfill valid candidates
+                        }
+                    }
                 }
+            } while (prunedStale);
 
-                sentEventsCurr.insert(levId);
-                return sentEventsCurr.size() >= f.limit;
-            }, [&](uint64_t approxWork){
-                if (approxWork > lastWorkChecked + 2'000) {
-                    lastWorkChecked = approxWork;
-                    return hoytech::curr_time_us() - startTime > timeBudgetMicroseconds;
+            if (complete) {
+                if constexpr (ephemeral) {
+                    auto ramCandidates = sub.ephemeralPin->query(filterGroupIndex, f, f.limit);
+                    size_t persistentIndex = 0;
+                    size_t ramIndex = 0;
+
+                    auto deliverCandidate = [&](const std::string &id, const auto &deliver){
+                        if (!sentEventIdsCurr.insert(id).second) return;
+                        if (sentEventIdsFull.insert(id).second) deliver();
+                    };
+
+                    while (sentEventIdsCurr.size() < f.limit &&
+                           (persistentIndex < persistentCandidates.size() || ramIndex < ramCandidates.size())) {
+                        bool useRam;
+                        if (persistentIndex == persistentCandidates.size()) useRam = true;
+                        else if (ramIndex == ramCandidates.size()) useRam = false;
+                        else useRam = ramCandidates[ramIndex]->createdAt >= persistentCandidates[persistentIndex].createdAt;
+
+                        if (useRam) {
+                            const auto &entry = ramCandidates[ramIndex++];
+                            if (hasEventDeletionTombstone(txn, entry->packed())) continue;
+                            deliverCandidate(std::string(entry->packed().id()), [&]{
+                                ephemeralCb(sub, entry);
+                            });
+                        } else {
+                            const auto &candidate = persistentCandidates[persistentIndex++];
+                            deliverCandidate(candidate.id, [&]{
+                                cb(sub, candidate.levId);
+                            });
+                        }
+                    }
                 }
-                return false;
-            });
+            }
 
             currScanTime += hoytech::curr_time_us() - startTime;
 
@@ -344,14 +447,20 @@ struct DBQuery : NonCopyable {
                    << " indexOnly=" << scanner->indexOnly
                    << " time=" << currScanTime << "us"
                    << " saveRestores=" << currScanSaveRestores
-                   << " recsFound=" << sentEventsCurr.size()
+                   << " recsFound=" << (ephemeral ? sentEventIdsCurr.size() : sentEventsCurr.size())
                    << " work=" << scanner->approxWork;
                 ;
             }
 
             scanner.reset();
             filterGroupIndex++;
-            sentEventsCurr.clear();
+            if constexpr (ephemeral) {
+                sentEventIdsCurr.clear();
+                persistentCandidates.clear();
+                persistentCandidateIds.clear();
+            } else {
+                sentEventsCurr.clear();
+            }
 
             currScanTime = 0;
             currScanSaveRestores = 0;
@@ -361,7 +470,7 @@ struct DBQuery : NonCopyable {
             LI << "[" << sub.connId << "] REQ='" << sub.subId.sv() << "'"
                << " totalTime=" << totalTime << "us"
                << " totalWork=" << totalWork
-               << " recsSent=" << sentEventsFull.size()
+               << " recsSent=" << sentCount()
             ;
         }
 

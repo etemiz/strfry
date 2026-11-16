@@ -75,6 +75,13 @@ public:
     // Nostr event counters (by kind)
     LabeledCounter nostrEventsByKind;
 
+    std::atomic<uint64_t> ephemeralStoreEvents{0};
+    std::atomic<uint64_t> ephemeralStoreBytes{0};
+    std::atomic<uint64_t> ephemeralStorePins{0};
+    std::atomic<uint64_t> ephemeralStorePinnedEntries{0};
+    std::atomic<uint64_t> ephemeralStoreJournalEntries{0};
+    std::atomic<uint64_t> ephemeralStoreInFlight{0};
+
     // Generate Prometheus text format output
     std::string render() const {
         std::ostringstream out;
@@ -102,6 +109,25 @@ public:
         for (const auto& [kind, count] : events) {
             out << "nostr_events_total{kind=\"" << kind << "\"} " << count << "\n";
         }
+
+        out << "# HELP nostr_ephemeral_store_events Resident RAM ephemeral events\n";
+        out << "# TYPE nostr_ephemeral_store_events gauge\n";
+        out << "nostr_ephemeral_store_events " << ephemeralStoreEvents.load() << "\n";
+        out << "# HELP nostr_ephemeral_store_bytes Charged resident RAM ephemeral bytes\n";
+        out << "# TYPE nostr_ephemeral_store_bytes gauge\n";
+        out << "nostr_ephemeral_store_bytes " << ephemeralStoreBytes.load() << "\n";
+        out << "# HELP nostr_ephemeral_store_pins Live ephemeral query pins\n";
+        out << "# TYPE nostr_ephemeral_store_pins gauge\n";
+        out << "nostr_ephemeral_store_pins " << ephemeralStorePins.load() << "\n";
+        out << "# HELP nostr_ephemeral_store_pinned_entries Entries captured by live query pins\n";
+        out << "# TYPE nostr_ephemeral_store_pinned_entries gauge\n";
+        out << "nostr_ephemeral_store_pinned_entries " << ephemeralStorePinnedEntries.load() << "\n";
+        out << "# HELP nostr_ephemeral_store_journal_entries Publications retained for query handoff\n";
+        out << "# TYPE nostr_ephemeral_store_journal_entries gauge\n";
+        out << "nostr_ephemeral_store_journal_entries " << ephemeralStoreJournalEntries.load() << "\n";
+        out << "# HELP nostr_ephemeral_store_inflight Publications not processed by every ReqMonitor\n";
+        out << "# TYPE nostr_ephemeral_store_inflight gauge\n";
+        out << "nostr_ephemeral_store_inflight " << ephemeralStoreInFlight.load() << "\n";
         
         return out.str();
     }

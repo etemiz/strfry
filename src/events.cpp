@@ -1,6 +1,7 @@
 #include <negentropy.h>
 
 #include "events.h"
+#include "EphemeralStore.h"
 #include "jsonParseUtils.h"
 
 
@@ -162,6 +163,11 @@ void parseAndVerifyEvent(const tao::json::value &origJson, secp256k1_context *se
 
 
 
+bool hasEventDeletionTombstone(lmdb::txn &txn, const PackedEventView &packed) {
+    return env.lookup_Event__deletion(txn, std::string(packed.id()) + std::string(packed.pubkey())).has_value();
+}
+
+
 std::optional<defaultDb::environment::View_Event> lookupEventById(lmdb::txn &txn, std::string_view id) {
     std::optional<defaultDb::environment::View_Event> output;
 
@@ -249,7 +255,7 @@ static bool isEventABeforeEventB(const PackedEventView &a, const PackedEventView
 }
 
 
-void writeEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, std::vector<EventToWrite> &evs, bool logDeletions) {
+void writeEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, std::vector<EventToWrite> &evs, bool logDeletions, EphemeralStore *ephemeralStore) {
     std::sort(evs.begin(), evs.end(), [](auto &a, auto &b) {
         auto aC = a.createdAt();
         auto bC = b.createdAt();
@@ -266,12 +272,15 @@ void writeEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, std::vect
 
             PackedEventView packed(ev.packedStr);
 
-            if (lookupEventById(txn, packed.id()) || (i != 0 && ev.id() == evs[i-1].id())) {
+            const bool isEphemeral = isEphemeralKind(packed.kind());
+            const bool memoryDuplicate = isEphemeral && ephemeralStore && ephemeralStore->contains(packed.id());
+
+            if (lookupEventById(txn, packed.id()) || memoryDuplicate || (i != 0 && ev.id() == evs[i-1].id())) {
                 ev.status = EventWriteStatus::Duplicate;
                 continue;
             }
 
-            if (env.lookup_Event__deletion(txn, std::string(packed.id()) + std::string(packed.pubkey()))) {
+            if (hasEventDeletionTombstone(txn, packed)) {
                 ev.status = EventWriteStatus::Deleted;
                 continue;
             }
@@ -363,6 +372,13 @@ void writeEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, std::vect
 
                     return true;
                 });
+            }
+
+            if (ev.status == EventWriteStatus::Pending && isEphemeral && ephemeralStore) {
+                // Relay-only RAM events are inserted by RelayWriter after the LMDB commit.
+                // Offline import/sync callers pass nullptr and retain the legacy DB behavior.
+                ev.status = EventWriteStatus::MemoryPending;
+                continue;
             }
 
             if (ev.status == EventWriteStatus::Pending) {

@@ -334,7 +334,8 @@ void RelayServer::ingesterProcessEvent(lmdb::txn &txn, RelayServerCtx &rsctx, ui
 
     {
         auto existing = lookupEventById(txn, packed.id());
-        if (existing) {
+        const bool memoryDuplicate = isEphemeralKind(packed.kind()) && ephemeralStore.contains(packed.id());
+        if (existing || memoryDuplicate) {
             auto hexId = to_hex(packed.id());
             LI << "[" << connId << "] Duplicate event, skipping: " << hexId;
             sendOKResponse(connId, hexId, true, "duplicate: have this event");

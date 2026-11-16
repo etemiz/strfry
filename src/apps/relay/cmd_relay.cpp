@@ -18,7 +18,11 @@ static void checkConfig() {
     }
 
     if (cfg().events__rejectEphemeralEventsOlderThanSeconds >= cfg().events__ephemeralEventsLifetimeSeconds) {
-        LW << "rejectEphemeralEventsOlderThanSeconds is >= ephemeralEventsLifetimeSeconds, which could result in unnecessary disk activity";
+        LW << "rejectEphemeralEventsOlderThanSeconds is >= ephemeralEventsLifetimeSeconds, which could result in unnecessary retention work";
+    }
+
+    if (cfg().events__ephemeralEventsMaxCount == 0 || cfg().events__ephemeralEventsMaxBytes == 0) {
+        LW << "ephemeralEventsMaxCount or ephemeralEventsMaxBytes is zero: new ephemeral events will be rejected";
     }
 }
 

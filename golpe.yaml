@@ -142,8 +142,26 @@ config:
     desc: "Ephemeral events older than this will be rejected"
     default: 60
   - name: events__ephemeralEventsLifetimeSeconds
-    desc: "Ephemeral events will be deleted from the DB when older than this"
+    desc: "Ephemeral events will be deleted from memory or the legacy DB when older than this"
     default: 300
+  - name: events__ephemeralEventsMaxCount
+    desc: "Maximum relay-process ephemeral events retained in memory; oldest accepted events are evicted"
+    default: 100000
+  - name: events__ephemeralEventsMaxBytes
+    desc: "Maximum charged bytes retained by the relay-process ephemeral memory store"
+    default: 268435456
+  - name: events__ephemeralMaxQueryCapturedEntries
+    desc: "Maximum entries captured by one ephemeral REQ snapshot"
+    default: 1000000
+  - name: events__ephemeralMaxTotalCapturedEntries
+    desc: "Maximum entries captured across all live ephemeral REQ snapshots"
+    default: 4000000
+  - name: events__ephemeralMaxJournalEntries
+    desc: "Maximum publications retained by the ephemeral handoff journal"
+    default: 100000
+  - name: events__ephemeralMaxInFlight
+    desc: "Maximum accepted RAM publications not yet processed by every ReqMonitor"
+    default: 10000
   - name: events__maxNumTags
     desc: "Maximum number of tags allowed"
     default: 2000

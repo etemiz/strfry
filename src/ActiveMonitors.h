@@ -7,6 +7,7 @@
 #include "Bytes32.h"
 #include "Subscription.h"
 #include "filters.h"
+#include "EphemeralStore.h"
 
 
 
@@ -25,6 +26,7 @@ struct ActiveMonitors : NonCopyable {
     struct MonitorItem {
         Monitor *mon;
         uint64_t latestEventId;
+        uint64_t latestEphemeralSeq;
     };
 
     using MonitorSet = flat_hash_map<NostrFilter*, MonitorItem>;
@@ -44,8 +46,8 @@ struct ActiveMonitors : NonCopyable {
 
 
   public:
-    bool addSub(lmdb::txn &txn, Subscription &&sub, uint64_t currEventId) {
-        if (sub.latestEventId != currEventId) throw herr("sub not up to date");
+    bool addSub(lmdb::txn &txn, Subscription &&sub, uint64_t currEventId, uint64_t currEphemeralSeq = MAX_U64) {
+        if (sub.latestEventId != currEventId || sub.latestEphemeralSeq != currEphemeralSeq) throw herr("sub not up to date");
 
         {
             auto *existing = findMonitor(sub.connId, sub.subId);
@@ -62,7 +64,7 @@ struct ActiveMonitors : NonCopyable {
         auto subId = sub.subId;
         auto *m = &connMonitors.try_emplace(subId, sub).first->second;
 
-        installLookups(m, currEventId);
+        installLookups(m, currEventId, currEphemeralSeq);
         return true;
     }
 
@@ -86,16 +88,26 @@ struct ActiveMonitors : NonCopyable {
     }
 
     void process(lmdb::txn &txn, defaultDb::environment::View_Event &ev, const std::function<void(RecipientList &&, uint64_t)> &cb) {
+        processImpl(PackedEventView(ev.buf), ev.primaryKeyId, false, cb);
+    }
+
+    void processEphemeral(const EphemeralStore::Entry &ev, const std::function<void(RecipientList &&, uint64_t)> &cb) {
+        processImpl(ev.packed(), ev.seq, true, cb);
+    }
+
+    void processImpl(PackedEventView packed, uint64_t ordinal, bool ephemeral, const std::function<void(RecipientList &&, uint64_t)> &cb) {
         RecipientList recipients;
 
         auto processMonitorSet = [&](MonitorSet &ms){
             for (auto &[f, item] : ms) {
-                if (item.latestEventId >= ev.primaryKeyId || item.mon->sub.latestEventId >= ev.primaryKeyId) continue;
-                item.latestEventId = ev.primaryKeyId;
+                auto &itemLatest = ephemeral ? item.latestEphemeralSeq : item.latestEventId;
+                auto &subLatest = ephemeral ? item.mon->sub.latestEphemeralSeq : item.mon->sub.latestEventId;
+                if (itemLatest >= ordinal || subLatest >= ordinal) continue;
+                itemLatest = ordinal;
 
-                if (f->doesMatch(PackedEventView(ev.buf))) {
+                if (f->doesMatch(packed)) {
                     recipients.emplace_back(item.mon->sub.connId, item.mon->sub.subId);
-                    item.mon->sub.latestEventId = ev.primaryKeyId;
+                    subLatest = ordinal;
                     continue;
                 }
             }
@@ -113,8 +125,6 @@ struct ActiveMonitors : NonCopyable {
                 it = std::prev(it);
             }
         };
-
-        auto packed = PackedEventView(ev.buf);
 
         {
             Bytes32 id(packed.id());
@@ -148,7 +158,7 @@ struct ActiveMonitors : NonCopyable {
         processMonitorSet(allOthers);
 
         if (recipients.size()) {
-            cb(std::move(recipients), ev.primaryKeyId);
+            cb(std::move(recipients), ordinal);
         }
     }
 
@@ -164,33 +174,33 @@ struct ActiveMonitors : NonCopyable {
         return &f2->second;
     }
 
-    void installLookups(Monitor *m, uint64_t currEventId) {
+    void installLookups(Monitor *m, uint64_t currEventId, uint64_t currEphemeralSeq) {
         for (auto &f : m->sub.filterGroup.filters) {
             if (f.ids) {
                 for (size_t i = 0; i < f.ids->size(); i++) {
                     auto res = allIds.try_emplace(Bytes32(f.ids->at(i)));
-                    res.first->second.try_emplace(&f, MonitorItem{m, currEventId});
+                    res.first->second.try_emplace(&f, MonitorItem{m, currEventId, currEphemeralSeq});
                 }
             } else if (f.authors) {
                 for (size_t i = 0; i < f.authors->size(); i++) {
                     auto res = allAuthors.try_emplace(Bytes32(f.authors->at(i)));
-                    res.first->second.try_emplace(&f, MonitorItem{m, currEventId});
+                    res.first->second.try_emplace(&f, MonitorItem{m, currEventId, currEphemeralSeq});
                 }
             } else if (f.tags.size()) {
                 for (const auto &[tagName, filterSet] : f.tags) {
                     for (size_t i = 0; i < filterSet.size(); i++) {
                         auto &tagSpec = getTagSpec(tagName, filterSet.at(i));
                         auto res = allTags.try_emplace(tagSpec);
-                        res.first->second.try_emplace(&f, MonitorItem{m, currEventId});
+                        res.first->second.try_emplace(&f, MonitorItem{m, currEventId, currEphemeralSeq});
                     }
                 }
             } else if (f.kinds) {
                 for (size_t i = 0; i < f.kinds->size(); i++) {
                     auto res = allKinds.try_emplace(f.kinds->at(i));
-                    res.first->second.try_emplace(&f, MonitorItem{m, currEventId});
+                    res.first->second.try_emplace(&f, MonitorItem{m, currEventId, currEphemeralSeq});
                 }
             } else {
-                allOthers.try_emplace(&f, MonitorItem{m, currEventId});
+                allOthers.try_emplace(&f, MonitorItem{m, currEventId, currEphemeralSeq});
             }
         }
     }

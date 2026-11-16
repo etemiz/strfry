@@ -3,6 +3,7 @@
 #include <parallel_hashmap/phmap_utils.h>
 
 #include "filters.h"
+#include "EphemeralStore.h"
 
 
 struct SubId {
@@ -59,6 +60,8 @@ struct Subscription : NonCopyable {
     // State
 
     uint64_t latestEventId = MAX_U64;
+    uint64_t latestEphemeralSeq = MAX_U64;
+    std::shared_ptr<EphemeralStore::QueryPin> ephemeralPin;
 };
 
 

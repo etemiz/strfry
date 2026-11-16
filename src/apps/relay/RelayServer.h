@@ -3,6 +3,8 @@
 #include <iostream>
 #include <memory>
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
 
 #include <hoytech/time.h>
 #include <hoytech/hex.h>
@@ -16,6 +18,7 @@
 #include "Subscription.h"
 #include "ThreadPool.h"
 #include "events.h"
+#include "EphemeralStore.h"
 #include "filters.h"
 #include "jsonParseUtils.h"
 #include "Decompressor.h"
@@ -101,6 +104,24 @@ struct MsgReqWorker : NonCopyable {
     MsgReqWorker(Var &&msg_) : msg(std::move(msg_)) {}
 };
 
+struct RamMonitorBarrier {
+    std::mutex mutex;
+    std::condition_variable cv;
+    size_t remaining;
+
+    explicit RamMonitorBarrier(size_t remaining) : remaining(remaining) {}
+
+    void done() {
+        std::lock_guard lock(mutex);
+        if (remaining && --remaining == 0) cv.notify_all();
+    }
+
+    bool wait() {
+        std::unique_lock lock(mutex);
+        return cv.wait_for(lock, std::chrono::seconds(5), [&]{ return remaining == 0; });
+    }
+};
+
 struct MsgReqMonitor : NonCopyable {
     struct NewSub {
         Subscription sub;
@@ -118,7 +139,15 @@ struct MsgReqMonitor : NonCopyable {
     struct DBChange {
     };
 
-    using Var = std::variant<NewSub, RemoveSub, CloseConn, DBChange>;
+    struct RamEvent {
+        EphemeralStore::EntryPtr entry;
+    };
+
+    struct RamDeletionBarrier {
+        std::shared_ptr<RamMonitorBarrier> barrier;
+    };
+
+    using Var = std::variant<NewSub, RemoveSub, CloseConn, DBChange, RamEvent, RamDeletionBarrier>;
     Var msg;
     MsgReqMonitor(Var &&msg_) : msg(std::move(msg_)) {}
 };
@@ -177,6 +206,7 @@ struct RelayServerCtx {
 
 struct RelayServer {
     uS::Async *hubTrigger = nullptr;
+    EphemeralStore ephemeralStore;
 
     // Thread Pools
 

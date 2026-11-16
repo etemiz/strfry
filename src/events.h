@@ -24,6 +24,7 @@ void parseAndVerifyEvent(const tao::json::value &origJson, secp256k1_context *se
 
 
 
+bool hasEventDeletionTombstone(lmdb::txn &txn, const PackedEventView &packed);
 std::optional<defaultDb::environment::View_Event> lookupEventById(lmdb::txn &txn, std::string_view id);
 defaultDb::environment::View_Event lookupEventByLevId(lmdb::txn &txn, uint64_t levId); // throws if can't find
 uint64_t getMostRecentLevId(lmdb::txn &txn);
@@ -57,11 +58,18 @@ inline std::string eventSourceTypeToStr(EventSourceType t) {
 
 enum class EventWriteStatus {
     Pending,
+    MemoryPending,
+    MemoryFull,
+    JournalFull,
+    Backpressure,
     Written,
     Duplicate,
     Replaced,
     Deleted,
 };
+
+
+class EphemeralStore;
 
 
 struct EventToWrite {
@@ -70,6 +78,9 @@ struct EventToWrite {
     void *userData = nullptr;
     EventWriteStatus status = EventWriteStatus::Pending;
     uint64_t levId = 0;
+    uint64_t ephemeralSeq = 0;
+    uint64_t acceptedOrder = 0;
+    bool ephemeralDeleted = false;
 
     EventToWrite() {}
 
@@ -87,7 +98,7 @@ struct EventToWrite {
 };
 
 
-void writeEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, std::vector<EventToWrite> &evs, bool logDeletions = true);
+void writeEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, std::vector<EventToWrite> &evs, bool logDeletions = true, EphemeralStore *ephemeralStore = nullptr);
 bool deleteEventBasic(lmdb::txn &txn, uint64_t levId);
 
 template <typename C>

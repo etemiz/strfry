@@ -40,13 +40,37 @@ void RelayServer::runReqMonitor(ThreadPool<MsgReqMonitor>::Thread &thr) {
 
                 msg->sub.latestEventId = latestEventId;
 
-                if (!monitors.addSub(txn, std::move(msg->sub), latestEventId)) {
+                const uint64_t latestEphemeralSeq = ephemeralStore.highWaterMark();
+                for (const auto &entry : ephemeralStore.replay(msg->sub.ephemeralPin, latestEphemeralSeq)) {
+                    if (hasEventDeletionTombstone(txn, entry->packed())) continue;
+                    if (msg->sub.filterGroup.doesMatch(entry->packed())) {
+                        sendEvent(connId, msg->sub.subId, entry->jsonStr);
+                    }
+                }
+                msg->sub.latestEphemeralSeq = latestEphemeralSeq;
+                msg->sub.ephemeralPin.reset();
+
+                if (!monitors.addSub(txn, std::move(msg->sub), latestEventId, latestEphemeralSeq)) {
                     sendNoticeError(connId, std::string("too many concurrent REQs"));
                 }
             } else if (auto msg = std::get_if<MsgReqMonitor::RemoveSub>(&newMsg.msg)) {
                 monitors.removeSub(msg->connId, msg->subId);
             } else if (auto msg = std::get_if<MsgReqMonitor::CloseConn>(&newMsg.msg)) {
                 monitors.closeConn(msg->connId);
+            } else if (auto msg = std::get_if<MsgReqMonitor::RamEvent>(&newMsg.msg)) {
+                if (!hasEventDeletionTombstone(txn, msg->entry->packed())) {
+                    monitors.processEphemeral(*msg->entry, [&](RecipientList &&recipients, uint64_t){
+                        sendEventToBatch(std::move(recipients), std::string(msg->entry->jsonStr));
+                    });
+                }
+                ephemeralStore.completeInFlight();
+            } else if (auto msg = std::get_if<MsgReqMonitor::RamDeletionBarrier>(&newMsg.msg)) {
+                // Messages later in this same batch must not reuse a pre-deletion
+                // snapshot after the writer has received the barrier acknowledgement.
+                txn.abort();
+                txn = env.txn_ro();
+                latestEventId = getMostRecentLevId(txn);
+                msg->barrier->done();
             } else if (std::get_if<MsgReqMonitor::DBChange>(&newMsg.msg)) {
                 env.foreach_Event(txn, [&](auto &ev){
                     monitors.process(txn, ev, [&](RecipientList &&recipients, uint64_t levId){

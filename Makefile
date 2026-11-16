@@ -18,3 +18,17 @@ test-subid: build/subid_tests
 
 build/subid_tests: test/SubIdTests.cpp build/golpe.h
 	$(CXX) $(CXXFLAGS) $(INCS) $< -o $@
+
+.PHONY: test-ephemeral-store
+test-ephemeral-store: build/ephemeral_store_tests
+	build/ephemeral_store_tests
+
+build/ephemeral_store_tests: test/EphemeralStoreTests.cpp src/EphemeralStore.h build/golpe.h
+	$(CXX) $(CXXFLAGS) $(INCS) $< -o $@ $(LDLIBS)
+
+.PHONY: test-ephemeral-fuzz
+test-ephemeral-fuzz: build/ephemeral_store_fuzz
+	build/ephemeral_store_fuzz
+
+build/ephemeral_store_fuzz: test/EphemeralStoreFuzz.cpp src/EphemeralStore.h build/golpe.h
+	$(CXX) $(CXXFLAGS) $(INCS) $< -o $@ $(LDLIBS)

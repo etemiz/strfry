@@ -14,6 +14,9 @@ constexpr auto kWriteFlushInterval = std::chrono::milliseconds(200);
 void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
     PluginEventSifter writePolicyPlugin;
     NegentropyFilterCache neFilterCache;
+    uint64_t ramEvictionsSinceLog = 0;
+    uint64_t nextAcceptedOrder = 0;
+    auto lastRamEvictionLog = std::chrono::steady_clock::now() - std::chrono::seconds(60);
 
     while(1) {
         auto newMsgs = thr.inbox.pop_all();
@@ -52,7 +55,7 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
 
             try {
                 auto txn = env.txn_rw();
-                writeEvents(txn, neFilterCache, newEvents);
+                writeEvents(txn, neFilterCache, newEvents, true, &ephemeralStore);
                 txn.commit();
             } catch (std::exception &e) {
                 LE << "Error writing " << newEvents.size() << " events: " << e.what();
@@ -72,6 +75,112 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                 return;
             }
 
+            // Apply RAM operations only after the LMDB commit. writeEvents() has
+            // already performed the normal duplicate and deletion-tombstone checks.
+            // Same-batch deletions are applied before any publication is dispatched,
+            // so a target is never briefly exposed and then withdrawn.
+            struct RamDeletion {
+                std::string id;
+                std::string pubkey;
+            };
+            std::vector<RamDeletion> ramDeletions;
+            std::vector<EphemeralStore::EntryPtr> ramPublications;
+
+            for (const auto &newEvent : newEvents) {
+                PackedEventView packed(newEvent.packedStr);
+                if (newEvent.status != EventWriteStatus::Written || packed.kind() != 5) continue;
+                packed.foreachTag([&](char tagName, std::string_view tagVal){
+                    if (tagName == 'e') ramDeletions.push_back({std::string(tagVal), std::string(packed.pubkey())});
+                    return true;
+                });
+            }
+
+            std::vector<EventToWrite *> ramInsertionOrder;
+            for (auto &newEvent : newEvents) {
+                if (newEvent.status == EventWriteStatus::MemoryPending) ramInsertionOrder.push_back(&newEvent);
+            }
+            std::sort(ramInsertionOrder.begin(), ramInsertionOrder.end(), [](const auto *a, const auto *b){
+                return a->acceptedOrder < b->acceptedOrder;
+            });
+
+            for (auto *newEventPtr : ramInsertionOrder) {
+                auto &newEvent = *newEventPtr;
+                PackedEventView packed(newEvent.packedStr);
+
+                bool deleted = false;
+                for (const auto &deletion : ramDeletions) {
+                    if (deletion.id == packed.id() && deletion.pubkey == packed.pubkey()) {
+                        deleted = true;
+                        break;
+                    }
+                }
+                if (deleted) {
+                    // The legacy LMDB path reports the earlier target as written,
+                    // even when a later event in the transaction deletes it.
+                    newEvent.status = EventWriteStatus::Written;
+                    newEvent.ephemeralDeleted = true;
+                    continue;
+                }
+
+                auto result = ephemeralStore.insert(
+                    newEvent.packedStr,
+                    newEvent.jsonStr,
+                    cfg().events__ephemeralEventsMaxCount,
+                    cfg().events__ephemeralEventsMaxBytes,
+                    cfg().events__ephemeralMaxJournalEntries,
+                    cfg().events__ephemeralMaxInFlight
+                );
+                ramEvictionsSinceLog += result.evictedCount;
+
+                if (result.status == EphemeralStore::InsertStatus::Inserted) {
+                    newEvent.status = EventWriteStatus::Written;
+                    newEvent.ephemeralSeq = result.entry->seq;
+                    ramPublications.emplace_back(std::move(result.entry));
+                } else if (result.status == EphemeralStore::InsertStatus::Duplicate) {
+                    newEvent.status = EventWriteStatus::Duplicate;
+                } else if (result.status == EphemeralStore::InsertStatus::JournalFull) {
+                    newEvent.status = EventWriteStatus::JournalFull;
+                } else if (result.status == EphemeralStore::InsertStatus::Backpressure) {
+                    newEvent.status = EventWriteStatus::Backpressure;
+                } else {
+                    newEvent.status = EventWriteStatus::MemoryFull;
+                }
+            }
+
+            // Wrong-author deletion attempts never affect the RAM store.
+            for (const auto &deletion : ramDeletions) {
+                auto target = ephemeralStore.lookup(deletion.id);
+                if (target && target->packed().pubkey() == deletion.pubkey) {
+                    ephemeralStore.remove(deletion.id);
+                }
+            }
+
+            for (const auto &entry : ramPublications) {
+                tpReqMonitor.dispatchToAll([entry]{
+                    return MsgReqMonitor{MsgReqMonitor::RamEvent{entry}};
+                });
+            }
+
+            // Do not acknowledge deletions until every ReqMonitor has passed
+            // all RAM events/replays queued before the deletion committed.
+            if (!ramDeletions.empty()) {
+                auto barrier = std::make_shared<RamMonitorBarrier>(cfg().relay__numThreads__reqMonitor);
+                tpReqMonitor.dispatchToAll([barrier]{
+                    return MsgReqMonitor{MsgReqMonitor::RamDeletionBarrier{barrier}};
+                });
+                if (!barrier->wait()) LE << "Timed out waiting for RAM deletion monitor barrier";
+            }
+
+            if (ramEvictionsSinceLog) {
+                auto now = std::chrono::steady_clock::now();
+                if (now - lastRamEvictionLog >= std::chrono::seconds(60)) {
+                    LI << "RAM ephemeral insert evictions: n=" << ramEvictionsSinceLog
+                       << " resident=" << ephemeralStore.size() << " bytes=" << ephemeralStore.bytes();
+                    ramEvictionsSinceLog = 0;
+                    lastRamEvictionLog = now;
+                }
+            }
+
             // Log
 
             for (auto &newEvent : newEvents) {
@@ -81,11 +190,23 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                 bool written = false;
 
                 if (newEvent.status == EventWriteStatus::Written) {
-                    LI << "Inserted event. id=" << eventIdHex << " levId=" << newEvent.levId;
+                    if (newEvent.ephemeralDeleted) {
+                        LI << "Accepted ephemeral event deleted in same batch. id=" << eventIdHex;
+                    } else if (newEvent.ephemeralSeq) {
+                        LI << "Accepted ephemeral event in RAM. id=" << eventIdHex << " seq=" << newEvent.ephemeralSeq;
+                    } else {
+                        LI << "Inserted event. id=" << eventIdHex << " levId=" << newEvent.levId;
+                    }
                     written = true;
                 } else if (newEvent.status == EventWriteStatus::Duplicate) {
                     message = "duplicate: have this event";
                     written = true;
+                } else if (newEvent.status == EventWriteStatus::MemoryFull) {
+                    message = "memory-limit: ephemeral event exceeds the configured memory budget";
+                } else if (newEvent.status == EventWriteStatus::JournalFull) {
+                    message = "memory-limit: ephemeral handoff journal full, retry later";
+                } else if (newEvent.status == EventWriteStatus::Backpressure) {
+                    message = "memory-limit: too many ephemeral events in flight, retry later";
                 } else if (newEvent.status == EventWriteStatus::Replaced) {
                     message = "replaced: have newer event";
                 } else if (newEvent.status == EventWriteStatus::Deleted) {
@@ -113,6 +234,7 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
 
                 if (res == PluginEventSifterResult::Accept) {
                     newEvents.emplace_back(std::move(msg->packedStr), std::move(msg->jsonStr), msg);
+                    newEvents.back().acceptedOrder = ++nextAcceptedOrder;
                 } else {
                     PackedEventView packed(msg->packedStr);
                     auto eventIdHex = to_hex(packed.id());

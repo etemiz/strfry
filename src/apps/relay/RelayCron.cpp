@@ -15,13 +15,25 @@ void RelayServer::runCron() {
         std::vector<uint64_t> expiredLevIds;
         uint64_t numEphemeral = 0;
         uint64_t numExpired = 0;
+        uint64_t now = hoytech::curr_time_s();
+
+        auto ramExpired = ephemeralStore.expire(now, cfg().events__ephemeralEventsLifetimeSeconds);
+        auto ramEvicted = ephemeralStore.enforceLimits(
+            cfg().events__ephemeralEventsMaxCount,
+            cfg().events__ephemeralEventsMaxBytes
+        );
+        if (ramExpired || ramEvicted) {
+            LI << "RAM ephemeral maintenance: expired=" << ramExpired << " evicted=" << ramEvicted
+               << " resident=" << ephemeralStore.size() << " bytes=" << ephemeralStore.bytes();
+        }
 
         {
             auto txn = env.txn_ro();
 
             auto mostRecent = getMostRecentLevId(txn);
-            uint64_t now = hoytech::curr_time_s();
-            uint64_t ephemeralCutoff = now - cfg().events__ephemeralEventsLifetimeSeconds;
+            const uint64_t ephemeralLifetime = cfg().events__ephemeralEventsLifetimeSeconds;
+            const bool ephemeralExpiryPossible = now >= ephemeralLifetime;
+            const uint64_t ephemeralCutoff = ephemeralExpiryPossible ? now - ephemeralLifetime : 0;
 
             env.generic_foreachFull(txn, env.dbi_Event__expiration, lmdb::to_sv<uint64_t>(0), lmdb::to_sv<uint64_t>(0), [&](auto k, auto v) {
                 auto expiration = lmdb::from_sv<uint64_t>(k);
@@ -35,7 +47,7 @@ void RelayServer::runCron() {
                     if (!view) throw herr("missing event from index, corrupt DB?");
                     uint64_t created = PackedEventView(view->buf).created_at();
 
-                    if (created <= ephemeralCutoff) {
+                    if (ephemeralExpiryPossible && created <= ephemeralCutoff) {
                         numEphemeral++;
                         expiredLevIds.emplace_back(levId);
                     }

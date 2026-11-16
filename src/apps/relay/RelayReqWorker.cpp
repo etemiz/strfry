@@ -4,11 +4,16 @@
 
 void RelayServer::runReqWorker(ThreadPool<MsgReqWorker>::Thread &thr) {
     Decompressor decomp;
-    QueryScheduler queries;
+    QueryScheduler queries(&ephemeralStore);
 
     queries.onEvent = [&](lmdb::txn &txn, const auto &sub, uint64_t levId, std::string_view eventPayload){
         if (sub.countOnly) return;
         sendEvent(sub.connId, sub.subId, decodeEventPayload(txn, decomp, eventPayload, nullptr, nullptr));
+    };
+
+    queries.onEphemeralEvent = [&](lmdb::txn &, const auto &sub, const EphemeralStore::EntryPtr &entry){
+        if (sub.countOnly) return;
+        sendEvent(sub.connId, sub.subId, entry->jsonStr);
     };
 
     queries.onComplete = [&](lmdb::txn &, Subscription &sub, uint64_t total){
@@ -43,8 +48,13 @@ void RelayServer::runReqWorker(ThreadPool<MsgReqWorker>::Thread &thr) {
             if (auto msg = std::get_if<MsgReqWorker::NewSub>(&newMsg.msg)) {
                 auto connId = msg->sub.connId;
 
+                auto subId = msg->sub.subId.str();
                 if (!queries.addSub(txn, std::move(msg->sub))) {
-                    sendNoticeError(connId, std::string("too many concurrent REQs"));
+                    if (queries.addSubError == "too many concurrent REQs") {
+                        sendNoticeError(connId, std::move(queries.addSubError));
+                    } else {
+                        sendClosedError(connId, subId, std::move(queries.addSubError));
+                    }
                 }
 
                 queries.process(txn);

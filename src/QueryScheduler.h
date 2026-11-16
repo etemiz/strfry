@@ -6,7 +6,13 @@
 struct QueryScheduler : NonCopyable {
     std::function<void(lmdb::txn &txn, const Subscription &sub, uint64_t levId, std::string_view eventPayload)> onEvent;
     std::function<void(lmdb::txn &txn, const Subscription &sub, const std::vector<uint64_t> &levIds)> onEventBatch;
+    std::function<void(lmdb::txn &txn, const Subscription &sub, const EphemeralStore::EntryPtr &entry)> onEphemeralEvent;
     std::function<void(lmdb::txn &txn, Subscription &sub, uint64_t total)> onComplete;
+
+    EphemeralStore *ephemeralStore;
+    std::string addSubError;
+
+    QueryScheduler(EphemeralStore *ephemeralStore_ = nullptr) : ephemeralStore(ephemeralStore_) {}
 
     // If false, then levIds returned to above callbacks can be stale (because they were deleted)
     // If false, then onEvent's eventPayload will always be ""
@@ -18,7 +24,21 @@ struct QueryScheduler : NonCopyable {
     std::vector<uint64_t> levIdBatch;
 
     bool addSub(lmdb::txn &txn, Subscription &&sub) {
+        addSubError.clear();
         sub.latestEventId = getMostRecentLevId(txn);
+        if (ephemeralStore) {
+            try {
+                sub.ephemeralPin = ephemeralStore->pin(
+                    &sub.filterGroup,
+                    cfg().events__ephemeralMaxQueryCapturedEntries,
+                    cfg().events__ephemeralMaxTotalCapturedEntries
+                );
+                sub.latestEphemeralSeq = sub.ephemeralPin->cutoffSeq;
+            } catch (const std::exception &e) {
+                addSubError = e.what();
+                return false;
+            }
+        }
 
         {
             auto *existing = findQuery(sub.connId, sub.subId);
@@ -29,6 +49,7 @@ struct QueryScheduler : NonCopyable {
         auto &connQueries = res.first->second;
 
         if (connQueries.size() >= cfg().relay__maxSubsPerConnection) {
+            addSubError = "too many concurrent REQs";
             return false;
         }
 
@@ -80,7 +101,7 @@ struct QueryScheduler : NonCopyable {
 
         auto eventPayloadCursor = lmdb::cursor::open(txn, env.dbi_EventPayload);
 
-        bool complete = q->process(txn, [&](const auto &sub, uint64_t levId){
+        auto persistentCb = [&](const auto &sub, uint64_t levId){
             std::string_view eventPayload;
 
             if (ensureExists) {
@@ -90,7 +111,15 @@ struct QueryScheduler : NonCopyable {
 
             if (onEvent) onEvent(txn, sub, levId, eventPayload);
             if (onEventBatch) levIdBatch.push_back(levId);
-        }, cfg().relay__queryTimesliceBudgetMicroseconds, cfg().relay__logging__dbScanPerf);
+        };
+
+        auto ephemeralCb = [&](const auto &sub, const EphemeralStore::EntryPtr &entry){
+            if (onEphemeralEvent) onEphemeralEvent(txn, sub, entry);
+        };
+
+        bool complete = ephemeralStore
+            ? q->processEphemeral(txn, persistentCb, *ephemeralStore, ephemeralCb, cfg().relay__queryTimesliceBudgetMicroseconds, cfg().relay__logging__dbScanPerf)
+            : q->process(txn, persistentCb, cfg().relay__queryTimesliceBudgetMicroseconds, cfg().relay__logging__dbScanPerf);
 
         if (onEventBatch) {
             onEventBatch(txn, q->sub, levIdBatch);
@@ -101,7 +130,7 @@ struct QueryScheduler : NonCopyable {
             auto connId = q->sub.connId;
             removeSub(connId, q->sub.subId);
 
-            if (onComplete) onComplete(txn, q->sub, q->sentEventsFull.size());
+            if (onComplete) onComplete(txn, q->sub, q->sentCount());
 
             delete q;
         } else {
