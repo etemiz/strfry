@@ -139,6 +139,7 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                                 }
                             }
 
+                            auto eventT0 = std::chrono::steady_clock::now();
                             try {
                                 ingesterProcessEvent(txn, rsctx, msg->connId, msg->ipAddr, arr[1], writerMsgs);
                             } catch (std::exception &e) {
@@ -146,6 +147,8 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                                                false, std::string("invalid: ") + e.what());
                                 if (cfg().relay__logging__invalidEvents) LI << "Rejected invalid event: " << e.what();
                             }
+                            PrometheusMetrics::getInstance().ingesterEventSeconds.observe(
+                                std::chrono::duration<double>(std::chrono::steady_clock::now() - eventT0).count());
                         } else if (cmd == "AUTH") {
                             PROM_INC_CLIENT_MSG(cmd);
                             if (cfg().relay__logging__dumpInAll) LI << "[" << msg->connId << "] dumpInAuth: " << msg->payload;

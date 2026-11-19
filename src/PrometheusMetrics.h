@@ -1,6 +1,10 @@
 #pragma once
 
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <string>
 #include <sstream>
 #include <map>
@@ -60,6 +64,45 @@ public:
         }
     };
 
+
+    // Fixed-bucket latency histogram (seconds). Thread-safe; buckets are
+    // cumulative at render time. Used for writer/plugin/ingester timing.
+    class Histogram {
+    public:
+        static constexpr std::size_t kBuckets = 8;
+        static constexpr double bounds[kBuckets] = {0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 5.0};
+
+        Histogram() {
+            for (auto &b : bucketCounts) b.store(0, std::memory_order_relaxed);
+        }
+
+        void observe(double seconds) {
+            if (seconds < 0) seconds = 0;
+            count.fetch_add(1, std::memory_order_relaxed);
+            sumNs.fetch_add(static_cast<uint64_t>(seconds * 1e9), std::memory_order_relaxed);
+            for (std::size_t i = 0; i < kBuckets; i++) {
+                if (seconds <= bounds[i]) bucketCounts[i].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        void render(std::ostringstream &out, const std::string &name, const std::string &help) const {
+            out << "# HELP " << name << " " << help << "\n";
+            out << "# TYPE " << name << " histogram\n";
+            for (std::size_t i = 0; i < kBuckets; i++) {
+                out << name << "_bucket{le=\"" << bounds[i] << "\"} "
+                    << bucketCounts[i].load(std::memory_order_relaxed) << "\n";
+            }
+            out << name << "_bucket{le=\"+Inf\"} " << count.load(std::memory_order_relaxed) << "\n";
+            out << name << "_sum " << (sumNs.load(std::memory_order_relaxed) / 1e9) << "\n";
+            out << name << "_count " << count.load(std::memory_order_relaxed) << "\n";
+        }
+
+    private:
+        std::array<std::atomic<uint64_t>, kBuckets> bucketCounts;
+        std::atomic<uint64_t> count{0};
+        std::atomic<uint64_t> sumNs{0};
+    };
+
     // Singleton instance
     static PrometheusMetrics& getInstance() {
         static PrometheusMetrics instance;
@@ -81,6 +124,15 @@ public:
     std::atomic<uint64_t> ephemeralStorePinnedEntries{0};
     std::atomic<uint64_t> ephemeralStoreJournalEntries{0};
     std::atomic<uint64_t> ephemeralStoreInFlight{0};
+
+    // Relay writer/ingester timing
+    Histogram writerPluginSeconds;   // writePolicy plugin RTT, per offered EVENT
+    Histogram writerWriteSeconds;    // writeEvents() + LMDB commit per flush
+    Histogram ingesterEventSeconds;  // EVENT parse + signature + duplicate checks
+    std::atomic<uint64_t> writerBatchMsgsLast{0};
+    std::atomic<uint64_t> writerBatchMsgsTotal{0};
+    std::atomic<uint64_t> writerBatchesTotal{0};
+
 
     // Generate Prometheus text format output
     std::string render() const {
@@ -129,6 +181,25 @@ public:
         out << "# TYPE nostr_ephemeral_store_inflight gauge\n";
         out << "nostr_ephemeral_store_inflight " << ephemeralStoreInFlight.load() << "\n";
         
+
+        // Writer/ingester timing
+        writerPluginSeconds.render(out, "nostr_writer_plugin_seconds",
+            "Write-policy plugin round-trip per offered EVENT (seconds)");
+        writerWriteSeconds.render(out, "nostr_writer_write_seconds",
+            "writeEvents plus LMDB commit per writer flush (seconds)");
+        ingesterEventSeconds.render(out, "nostr_ingester_event_seconds",
+            "Ingester EVENT parse/verify time per event (seconds)");
+
+        out << "# HELP nostr_writer_batch_msgs_last Messages delivered by the last writer pop_all()\n";
+        out << "# TYPE nostr_writer_batch_msgs_last gauge\n";
+        out << "nostr_writer_batch_msgs_last " << writerBatchMsgsLast.load() << "\n";
+        out << "# HELP nostr_writer_batch_msgs_total Messages delivered to the writer\n";
+        out << "# TYPE nostr_writer_batch_msgs_total counter\n";
+        out << "nostr_writer_batch_msgs_total " << writerBatchMsgsTotal.load() << "\n";
+        out << "# HELP nostr_writer_batches_total Writer pop_all() batches\n";
+        out << "# TYPE nostr_writer_batches_total counter\n";
+        out << "nostr_writer_batches_total " << writerBatchesTotal.load() << "\n";
+
         return out.str();
     }
 

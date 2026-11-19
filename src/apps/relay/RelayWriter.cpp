@@ -8,11 +8,22 @@
 namespace {
 constexpr std::size_t kWriteFlushMaxEvents = 500;
 constexpr auto kWriteFlushInterval = std::chrono::milliseconds(200);
+
+// RAII timer so a thrown write/plugin error still records the duration.
+struct HistTimer {
+    PrometheusMetrics::Histogram &hist;
+    std::chrono::steady_clock::time_point t0;
+    explicit HistTimer(PrometheusMetrics::Histogram &h): hist(h), t0(std::chrono::steady_clock::now()) {}
+    ~HistTimer() {
+        hist.observe(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+};
 }
 
 
 void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
     PluginEventSifter writePolicyPlugin;
+    auto &pm = PrometheusMetrics::getInstance();
     NegentropyFilterCache neFilterCache;
     uint64_t ramEvictionsSinceLog = 0;
     uint64_t nextAcceptedOrder = 0;
@@ -20,6 +31,9 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
 
     while(1) {
         auto newMsgs = thr.inbox.pop_all();
+        pm.writerBatchMsgsLast.store(newMsgs.size());
+        pm.writerBatchMsgsTotal.fetch_add(newMsgs.size(), std::memory_order_relaxed);
+        pm.writerBatchesTotal.fetch_add(1, std::memory_order_relaxed);
 
         // Filter out messages from already closed sockets
 
@@ -54,6 +68,7 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
             // Do write
 
             try {
+                HistTimer timer(pm.writerWriteSeconds);
                 auto txn = env.txn_rw();
                 writeEvents(txn, neFilterCache, newEvents, true, &ephemeralStore);
                 txn.commit();
@@ -230,7 +245,10 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                 tao::json::value evJson = tao::json::from_string(msg->jsonStr);
                 EventSourceType sourceType = msg->ipAddr.size() == 4 ? EventSourceType::IP4 : EventSourceType::IP6;
                 std::string okMsg;
-                auto res = writePolicyPlugin.acceptEvent(cfg().relay__writePolicy__plugin, evJson, sourceType, msg->ipAddr, msg->authed, okMsg);
+                auto res = [&]() {
+                    HistTimer timer(pm.writerPluginSeconds);
+                    return writePolicyPlugin.acceptEvent(cfg().relay__writePolicy__plugin, evJson, sourceType, msg->ipAddr, msg->authed, okMsg);
+                }();
 
                 if (res == PluginEventSifterResult::Accept) {
                     newEvents.emplace_back(std::move(msg->packedStr), std::move(msg->jsonStr), msg);
