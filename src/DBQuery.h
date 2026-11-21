@@ -7,6 +7,8 @@
 #include "filters.h"
 #include "events.h"
 
+#include <cstring>
+
 
 struct DBScan : NonCopyable {
     struct CandidateEvent {
@@ -281,6 +283,31 @@ struct DBScan : NonCopyable {
 };
 
 
+struct EventIdKey {
+    uint64_t a;
+    uint64_t b;
+
+    bool operator==(const EventIdKey &other) const {
+        return a == other.a && b == other.b;
+    }
+};
+
+struct EventIdKeyHash {
+    size_t operator()(const EventIdKey &key) const {
+        return key.a ^ (key.b + 0x9e3779b97f4a7c15ULL + (key.a << 6) + (key.a >> 2));
+    }
+};
+
+inline EventIdKey eventIdKey(const PackedEventView &packed) {
+    // Event IDs are SHA256 outputs. The first 128 bits are effectively unique
+    // and avoid storing 64-byte strings for every result in a large query.
+    auto id = packed.id();
+    EventIdKey key{};
+    std::memcpy(&key.a, id.data(), sizeof(key.a));
+    std::memcpy(&key.b, id.data() + sizeof(key.a), sizeof(key.b));
+    return key;
+}
+
 struct DBQuery : NonCopyable {
     using EventCallback = std::function<void(const Subscription &, uint64_t)>;
     using EphemeralEventCallback = std::function<void(const Subscription &, const EphemeralStore::EntryPtr &)>;
@@ -288,7 +315,7 @@ struct DBQuery : NonCopyable {
     struct PersistentCandidate {
         uint64_t levId;
         uint64_t createdAt;
-        std::string id;
+        EventIdKey id;
     };
 
     Subscription sub;
@@ -298,10 +325,10 @@ struct DBQuery : NonCopyable {
     bool dead = false; // external flag
     flat_hash_set<uint64_t> sentEventsFull;
     flat_hash_set<uint64_t> sentEventsCurr;
-    flat_hash_set<std::string> sentEventIdsFull;
-    flat_hash_set<std::string> sentEventIdsCurr;
+    flat_hash_set<EventIdKey, EventIdKeyHash> sentEventIdsFull;
+    flat_hash_set<EventIdKey, EventIdKeyHash> sentEventIdsCurr;
     std::vector<PersistentCandidate> persistentCandidates;
-    flat_hash_set<std::string> persistentCandidateIds;
+    flat_hash_set<EventIdKey, EventIdKeyHash> persistentCandidateIds;
     uint64_t lastWorkChecked = 0;
 
     uint64_t currScanTime = 0;
@@ -356,10 +383,10 @@ struct DBQuery : NonCopyable {
                         if (!view) return false;
 
                         PackedEventView packed(view->buf);
-                        std::string id(packed.id());
+                        const EventIdKey id = eventIdKey(packed);
                         if (!persistentCandidateIds.insert(id).second) return false;
 
-                        persistentCandidates.push_back({levId, packed.created_at(), std::move(id)});
+                        persistentCandidates.push_back({levId, packed.created_at(), id});
                         return persistentCandidates.size() >= f.limit;
                     } else {
                         if (sentEventsFull.find(levId) == sentEventsFull.end()) {
@@ -403,7 +430,7 @@ struct DBQuery : NonCopyable {
                     size_t persistentIndex = 0;
                     size_t ramIndex = 0;
 
-                    auto deliverCandidate = [&](const std::string &id, const auto &deliver){
+                    auto deliverCandidate = [&](const EventIdKey &id, const auto &deliver){
                         if (!sentEventIdsCurr.insert(id).second) return;
                         if (sentEventIdsFull.insert(id).second) deliver();
                     };
@@ -418,7 +445,7 @@ struct DBQuery : NonCopyable {
                         if (useRam) {
                             const auto &entry = ramCandidates[ramIndex++];
                             if (hasEventDeletionTombstone(txn, entry->packed())) continue;
-                            deliverCandidate(std::string(entry->packed().id()), [&]{
+                            deliverCandidate(eventIdKey(entry->packed()), [&]{
                                 ephemeralCb(sub, entry);
                             });
                         } else {

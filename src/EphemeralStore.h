@@ -7,9 +7,11 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -235,6 +237,15 @@ class EphemeralStore {
         byId.emplace(std::move(id), seq);
         byCreated.emplace(std::make_pair(createdAt, seq), seq);
         byKind[kind].emplace(std::make_pair(createdAt, seq), seq);
+        {
+            auto packed = entry->packed();
+            byAuthor[std::string(packed.pubkey())].emplace(std::make_pair(createdAt, seq), seq);
+            packed.foreachTag([&](char tagName, std::string_view tagVal){
+                if (!isIndexedTag(tagName)) return true;
+                byTag[tagIndexKey(tagName, tagVal)].emplace(std::make_pair(createdAt, seq), seq);
+                return true;
+            });
+        }
         totalBytes += entry->chargedBytes;
         highWater = seq;
         if (!pinCounts.empty()) {
@@ -462,6 +473,50 @@ class EphemeralStore {
         }
         if (kindEntryCount != bySeq.size()) return false;
 
+        size_t authorEntryCount = 0;
+        for (const auto &[pubkey, entries] : byAuthor) {
+            if (entries.empty()) return false;
+            for (const auto &[key, seq] : entries) {
+                if (key.second != seq) return false;
+                auto seqIt = bySeq.find(seq);
+                if (seqIt == bySeq.end() || !seqIt->second || seqIt->second->createdAt != key.first ||
+                    std::string(seqIt->second->packed().pubkey()) != pubkey) return false;
+                authorEntryCount++;
+            }
+        }
+        if (authorEntryCount != bySeq.size()) return false;
+
+        size_t tagEntryCount = 0;
+        for (const auto &[entryKey, entries] : byTag) {
+            if (entries.empty() || entryKey.empty() || !isIndexedTag(entryKey[0])) return false;
+            for (const auto &[key, seq] : entries) {
+                if (key.second != seq) return false;
+                auto seqIt = bySeq.find(seq);
+                if (seqIt == bySeq.end() || !seqIt->second || seqIt->second->createdAt != key.first) return false;
+                bool found = false;
+                seqIt->second->packed().foreachTag([&](char tagName, std::string_view tagVal){
+                    if (tagIndexKey(tagName, tagVal) == entryKey) {
+                        found = true;
+                        return false;
+                    }
+                    return true;
+                });
+                if (!found) return false;
+                tagEntryCount++;
+            }
+        }
+        size_t expectedTagEntries = 0;
+        for (const auto &[seq, entry] : bySeq) {
+            (void)seq;
+            std::set<std::string> keys;
+            entry->packed().foreachTag([&](char tagName, std::string_view tagVal){
+                if (isIndexedTag(tagName)) keys.insert(tagIndexKey(tagName, tagVal));
+                return true;
+            });
+            expectedTagEntries += keys.size();
+        }
+        if (tagEntryCount != expectedTagEntries) return false;
+
         for (const auto &[cutoff, count] : pinCounts) {
             if (count == 0 || cutoff > highWater) return false;
         }
@@ -502,10 +557,66 @@ class EphemeralStore {
         metrics.ephemeralStoreInFlight.store(inFlight, std::memory_order_relaxed);
     }
 
+    static bool isIndexedTag(char tag) {
+        return tag == 'e' || tag == 'p' || tag == 'E' || tag == 'P';
+    }
+
+    static std::string tagIndexKey(char tag, std::string_view value) {
+        std::string key;
+        key.reserve(1 + value.size());
+        key.push_back(tag);
+        key.append(value);
+        return key;
+    }
+
+    static std::vector<EntryPtr> mergeNewest(std::vector<std::vector<EntryPtr>> perSource, uint64_t limit) {
+        std::vector<EntryPtr> output;
+        if (limit == 0) return output;
+        output.reserve(static_cast<size_t>(std::min<uint64_t>(limit, 4096)));
+
+        std::vector<size_t> offsets(perSource.size(), 0);
+        std::unordered_set<uint64_t> seen;
+        while (output.size() < limit) {
+            size_t best = perSource.size();
+            for (size_t i = 0; i < perSource.size(); i++) {
+                if (offsets[i] >= perSource[i].size()) continue;
+                const auto &candidate = perSource[i][offsets[i]];
+                if (best == perSource.size()) {
+                    best = i;
+                    continue;
+                }
+                const auto &current = perSource[best][offsets[best]];
+                if (candidate->createdAt > current->createdAt ||
+                    (candidate->createdAt == current->createdAt && candidate->seq > current->seq)) {
+                    best = i;
+                }
+            }
+            if (best == perSource.size()) break;
+
+            const auto &entry = perSource[best][offsets[best]++];
+            if (seen.insert(entry->seq).second) output.push_back(entry);
+        }
+        return output;
+    }
+
     std::vector<EntryPtr> captureFilterLocked(const NostrFilter &filter, uint64_t maxCapture) const {
         std::vector<EntryPtr> output;
         const uint64_t limit = std::min(filter.limit, maxCapture);
         if (limit == 0 || filter.neverMatch) return output;
+
+        // The RAM store only contains ephemeral kinds. If a filter names kinds
+        // but none of them are ephemeral, no scan is needed at all.
+        if (filter.kinds) {
+            bool anyEphemeral = false;
+            for (size_t i = 0; i < filter.kinds->size(); i++) {
+                const uint64_t kind = filter.kinds->at(i);
+                if (kind >= 20'000 && kind < 30'000) {
+                    anyEphemeral = true;
+                    break;
+                }
+            }
+            if (!anyEphemeral) return output;
+        }
 
         if (filter.ids) {
             output.reserve(static_cast<size_t>(std::min<uint64_t>(limit, filter.ids->size())));
@@ -530,7 +641,61 @@ class EphemeralStore {
                 output.insert(position, entry);
                 if (output.size() > limit) output.pop_back();
             }
-        } else if (filter.kinds && filter.kinds->size() <= 16) {
+            return output;
+        }
+
+        auto collectIndex = [&](const auto &index, const std::string &key,
+                                std::vector<std::vector<EntryPtr>> &perSource) {
+            auto it = index.find(key);
+            if (it == index.end()) return;
+            std::vector<EntryPtr> matches;
+            for (auto entryIt = it->second.rbegin(); entryIt != it->second.rend() && matches.size() < limit; ++entryIt) {
+                const auto &entry = bySeq.at(entryIt->second);
+                if (filter.doesMatch(entry->packed())) matches.push_back(entry);
+            }
+            if (!matches.empty()) perSource.push_back(std::move(matches));
+        };
+
+        if (filter.authors) {
+            std::vector<std::vector<EntryPtr>> perSource;
+            perSource.reserve(filter.authors->size());
+            for (size_t i = 0; i < filter.authors->size(); i++) {
+                collectIndex(byAuthor, filter.authors->at(i), perSource);
+            }
+            return mergeNewest(std::move(perSource), limit);
+        }
+
+        // One matching tag field is enough to narrow the candidates; doesMatch()
+        // still enforces the other tag filters. e/p/E/P are indexed to keep the
+        // common no-kinds tag queries off the full-store scan.
+        {
+            char chosenTag = 0;
+            uint64_t bestCost = std::numeric_limits<uint64_t>::max();
+            for (const auto &[tag, tagSet] : filter.tags) {
+                if (!isIndexedTag(tag)) continue;
+                uint64_t cost = 0;
+                for (size_t i = 0; i < tagSet.size(); i++) {
+                    auto it = byTag.find(tagIndexKey(tag, tagSet.at(i)));
+                    if (it != byTag.end()) cost += it->second.size();
+                }
+                if (chosenTag == 0 || cost < bestCost) {
+                    chosenTag = tag;
+                    bestCost = cost;
+                }
+            }
+
+            if (chosenTag != 0) {
+                const auto &tagSet = filter.tags.find(chosenTag)->second;
+                std::vector<std::vector<EntryPtr>> perSource;
+                perSource.reserve(tagSet.size());
+                for (size_t i = 0; i < tagSet.size(); i++) {
+                    collectIndex(byTag, tagIndexKey(chosenTag, tagSet.at(i)), perSource);
+                }
+                return mergeNewest(std::move(perSource), limit);
+            }
+        }
+
+        if (filter.kinds) {
             std::vector<std::vector<EntryPtr>> perKind;
             perKind.reserve(filter.kinds->size());
 
@@ -546,31 +711,12 @@ class EphemeralStore {
                 }
             }
 
-            // Each per-kind vector is already newest-first. Merge their cursors so
-            // interleaved kinds retain the global created_at/sequence ordering.
-            std::vector<size_t> offsets(perKind.size(), 0);
-            while (output.size() < limit) {
-                size_t best = perKind.size();
-                for (size_t i = 0; i < perKind.size(); i++) {
-                    if (offsets[i] >= perKind[i].size()) continue;
-                    const auto &candidate = perKind[i][offsets[i]];
-                    if (best == perKind.size()) {
-                        best = i;
-                    } else {
-                        const auto &current = perKind[best][offsets[best]];
-                        if (candidate->createdAt > current->createdAt ||
-                            (candidate->createdAt == current->createdAt && candidate->seq > current->seq)) best = i;
-                    }
-                }
+            return mergeNewest(std::move(perKind), limit);
+        }
 
-                if (best == perKind.size()) break;
-                output.push_back(perKind[best][offsets[best]++]);
-            }
-        } else {
-            for (auto it = byCreated.rbegin(); it != byCreated.rend() && output.size() < limit; ++it) {
-                const auto &entry = bySeq.at(it->second);
-                if (filter.doesMatch(entry->packed())) output.push_back(entry);
-            }
+        for (auto it = byCreated.rbegin(); it != byCreated.rend() && output.size() < limit; ++it) {
+            const auto &entry = bySeq.at(it->second);
+            if (filter.doesMatch(entry->packed())) output.push_back(entry);
         }
 
         return output;
@@ -616,6 +762,22 @@ class EphemeralStore {
             if (kindIt->second.empty()) byKind.erase(kindIt);
         }
 
+        auto authorIt = byAuthor.find(std::string(packed.pubkey()));
+        if (authorIt != byAuthor.end()) {
+            authorIt->second.erase({entry->createdAt, seq});
+            if (authorIt->second.empty()) byAuthor.erase(authorIt);
+        }
+
+        packed.foreachTag([&](char tagName, std::string_view tagVal){
+            if (!isIndexedTag(tagName)) return true;
+            auto tagIt = byTag.find(tagIndexKey(tagName, tagVal));
+            if (tagIt != byTag.end()) {
+                tagIt->second.erase({entry->createdAt, seq});
+                if (tagIt->second.empty()) byTag.erase(tagIt);
+            }
+            return true;
+        });
+
         totalBytes -= entry->chargedBytes;
         bySeq.erase(seqIt);
         updateMetrics();
@@ -625,6 +787,8 @@ class EphemeralStore {
     std::map<std::string, uint64_t, std::less<>> byId;
     std::map<std::pair<uint64_t, uint64_t>, uint64_t> byCreated;
     std::map<uint64_t, std::map<std::pair<uint64_t, uint64_t>, uint64_t>> byKind;
+    std::map<std::string, std::map<std::pair<uint64_t, uint64_t>, uint64_t>> byAuthor;
+    std::map<std::string, std::map<std::pair<uint64_t, uint64_t>, uint64_t>> byTag;
     std::map<uint64_t, EntryPtr> bySeq;
     std::map<uint64_t, size_t> pinCounts;
     std::map<uint64_t, EntryPtr> journal;

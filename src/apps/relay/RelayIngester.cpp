@@ -19,11 +19,9 @@ namespace reqflood {
     static Window global;
 }
 
-// EVENT flood protection - per-IP and global rate limiting for
-// EVENT before it reaches the single writer thread (which calls the write
-// policy plugin synchronously per event). A distributed low-and-slow write
-// swarm can saturate that writer while staying under the policy's per-IP
-// quotas; shedding here keeps the relay responsive. Config-gated:
+// EVENT flood protection. Per-IP limits run before JSON parsing; the global
+// limit runs only after signature verification so invalid traffic cannot
+// consume the shared writer budget. Config-gated:
 // relay__maxEventPerIPPerDecaSec / relay__maxEventPerDecaSecGlobal (0 = off).
 namespace eventflood {
     struct Window {
@@ -33,7 +31,8 @@ namespace eventflood {
 
     static std::mutex mtx;
     static std::unordered_map<std::string, Window> perIP;
-    static Window global;
+    static Window perIPWindow;
+    static Window verifiedGlobal;
 
     static std::string idOf(const tao::json::value &v) {
         try {
@@ -61,6 +60,21 @@ namespace eventflood {
             if (memcmp(ip.data(), pre, 12) == 0 && (unsigned char)ip[12] == 127) return true;
         }
         return false;
+    }
+
+    // Count only events that passed signature verification and were queued for
+    // the writer. Invalid pre-signature traffic must not consume this budget.
+    static bool allowVerifiedGlobal() {
+        const bool glCap = cfg().relay__maxEventPerDecaSecGlobal > 0;
+        if (!glCap) return true;
+        const uint64_t win = hoytech::curr_time_us() / 10'000'000;
+        std::lock_guard<std::mutex> lock(mtx);
+        if (verifiedGlobal.windowStart != win) {
+            verifiedGlobal.windowStart = win;
+            verifiedGlobal.count = 0;
+        }
+        verifiedGlobal.count++;
+        return verifiedGlobal.count <= (uint64_t)cfg().relay__maxEventPerDecaSecGlobal;
     }
 }
 
@@ -104,48 +118,52 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             PROM_INC_CLIENT_MSG(cmd);
                             if (cfg().relay__logging__dumpInEvents) LI << "[" << msg->connId << "] dumpInEvent: " << msg->payload; 
 
-                            // Shed EVENTs at ingress before the writer/plugin path.
+                            // Per-IP shedding is safe before parsing and verification:
+                            // it only protects this IP's ingester budget. The global
+                            // budget is enforced after verification below, so invalid
+                            // or unsigned garbage cannot starve legitimate writers.
                             {
                                 const bool ipCap = cfg().relay__maxEventPerIPPerDecaSec > 0;
-                                const bool glCap = cfg().relay__maxEventPerDecaSecGlobal > 0;
-                                if ((ipCap || glCap) && !eventflood::isLoopbackIP(msg->ipAddr)) {
+                                if (ipCap && !eventflood::isLoopbackIP(msg->ipAddr)) {
                                     bool limited = false;
-                                    std::string lmsg;
                                     const uint64_t win = hoytech::curr_time_us() / 10'000'000;
                                     {
                                         std::lock_guard<std::mutex> lock(eventflood::mtx);
-                                        if (eventflood::global.windowStart != win) {
+                                        if (eventflood::perIPWindow.windowStart != win) {
                                             for (auto it = eventflood::perIP.begin(); it != eventflood::perIP.end(); ) {
                                                 if (win - it->second.windowStart > 6) it = eventflood::perIP.erase(it);
                                                 else ++it;
                                             }
-                                            eventflood::global.windowStart = win;
-                                            eventflood::global.count = 0;
+                                            eventflood::perIPWindow.windowStart = win;
                                         }
-                                        eventflood::global.count++;
                                         auto &w = eventflood::perIP[msg->ipAddr];
                                         if (w.windowStart != win) { w.windowStart = win; w.count = 0; }
                                         w.count++;
-                                        if (ipCap && w.count > (uint64_t)cfg().relay__maxEventPerIPPerDecaSec) {
-                                            limited = true; lmsg = "rate-limited: too many events, slow down";
-                                        } else if (glCap && eventflood::global.count > (uint64_t)cfg().relay__maxEventPerDecaSecGlobal) {
-                                            limited = true; lmsg = "rate-limited: server busy, retry later";
-                                        }
+                                        if (w.count > (uint64_t)cfg().relay__maxEventPerIPPerDecaSec) limited = true;
                                     }
                                     if (limited) {
-                                        sendOKResponse(msg->connId, eventflood::idOf(arr[1]), false, lmsg);
+                                        sendOKResponse(msg->connId, eventflood::idOf(arr[1]), false, "rate-limited: too many events, slow down");
                                         continue;
                                     }
                                 }
                             }
 
                             auto eventT0 = std::chrono::steady_clock::now();
+                            const size_t writerMsgsBefore = writerMsgs.size();
                             try {
                                 ingesterProcessEvent(txn, rsctx, msg->connId, msg->ipAddr, arr[1], writerMsgs);
                             } catch (std::exception &e) {
                                 sendOKResponse(msg->connId, arr[1].is_object() && arr[1].at("id").is_string() ? arr[1].at("id").get_string() : "?",
                                                false, std::string("invalid: ") + e.what());
                                 if (cfg().relay__logging__invalidEvents) LI << "Rejected invalid event: " << e.what();
+                            }
+                            if (writerMsgs.size() > writerMsgsBefore &&
+                                !eventflood::isLoopbackIP(msg->ipAddr) &&
+                                !eventflood::allowVerifiedGlobal()) {
+                                writerMsgs.pop_back();
+                                sendOKResponse(msg->connId, eventflood::idOf(arr[1]), false,
+                                               "rate-limited: server busy, retry later");
+                                continue;
                             }
                             PrometheusMetrics::getInstance().ingesterEventSeconds.observe(
                                 std::chrono::duration<double>(std::chrono::steady_clock::now() - eventT0).count());

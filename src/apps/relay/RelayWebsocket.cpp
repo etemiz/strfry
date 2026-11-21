@@ -9,17 +9,15 @@
 #include <unordered_map>
 #include <cstring>
 
-// Cheap raw EVENT ingress shedding. A distributed write swarm
-// sends huge EVENT frames; parsing them all in the ingester makes pop_all()
-// batches take tens of seconds, so fresh (legit) EVENTs wait behind them even
-// though the writer is fine. Drop over-limit EVENTs here, before JSON parse and
-// before dispatch, keeping ingester batches small. Only messages whose first
-// non-space bytes are `["EVENT"` are counted; REQ/CLOSE/etc are untouched.
+// Cheap raw EVENT ingress shedding for per-IP flood protection. A single IP
+// sending huge EVENT frames is dropped before JSON parsing. The global budget
+// is not enforced here: it is enforced after verification in the ingester.
+// REQ/CLOSE/etc are untouched.
 namespace wseventflood {
     struct Window { uint64_t windowStart = 0; uint64_t count = 0; };
     static std::mutex mtx;
     static std::unordered_map<std::string, Window> perIP;
-    static Window global;
+    static Window perIPWindow;
 
     static bool isLoopbackIP(const std::string &ip) {
         if (ip.size() == 4) return (unsigned char)ip[0] == 127;
@@ -37,35 +35,43 @@ namespace wseventflood {
     // returns true if this EVENT should be shed.
     static bool shed(const std::string &ip) {
         const bool ipCap = cfg().relay__maxEventPerIPPerDecaSec > 0;
-        const bool glCap = cfg().relay__maxEventPerDecaSecGlobal > 0;
-        if (!ipCap && !glCap) return false;
+        if (!ipCap) return false;
         if (isLoopbackIP(ip)) return false; // local health checks
         const uint64_t win = hoytech::curr_time_us() / 10'000'000;
         std::lock_guard<std::mutex> lock(mtx);
-        if (global.windowStart != win) {
+        if (perIPWindow.windowStart != win) {
             for (auto it = perIP.begin(); it != perIP.end(); ) {
                 if (win - it->second.windowStart > 6) it = perIP.erase(it);
                 else ++it;
             }
-            global.windowStart = win;
-            global.count = 0;
+            perIPWindow.windowStart = win;
         }
-        global.count++;
         auto &w = perIP[ip];
         if (w.windowStart != win) { w.windowStart = win; w.count = 0; }
         w.count++;
-        if (ipCap && w.count > (uint64_t)cfg().relay__maxEventPerIPPerDecaSec) return true;
-        if (glCap && global.count > (uint64_t)cfg().relay__maxEventPerDecaSecGlobal) return true;
-        return false;
+        return w.count > (uint64_t)cfg().relay__maxEventPerIPPerDecaSec;
     }
+}
+
+static void skipJsonWhitespace(const char *m, size_t len, size_t &i) {
+    while (i < len && (m[i] == ' ' || m[i] == '\t' || m[i] == '\r' || m[i] == '\n')) i++;
 }
 
 static bool looksLikeEventMessage(const char *m, size_t len) {
     size_t i = 0;
-    while (i < len && (m[i] == ' ' || m[i] == '\t' || m[i] == '\r' || m[i] == '\n')) i++;
-    static const char prefix[] = "[\"EVENT\"";
-    if (len - i < sizeof(prefix) - 1) return false;
-    return memcmp(m + i, prefix, sizeof(prefix) - 1) == 0;
+    skipJsonWhitespace(m, len, i);
+    if (i >= len || m[i] != '[') return false;
+    i++;
+    skipJsonWhitespace(m, len, i);
+    if (i >= len || m[i] != '"') return false;
+    i++;
+    static const char command[] = "EVENT";
+    if (len - i < sizeof(command) - 1 || memcmp(m + i, command, sizeof(command) - 1) != 0) return false;
+    i += sizeof(command) - 1;
+    if (i >= len || m[i] != '"') return false;
+    i++;
+    skipJsonWhitespace(m, len, i);
+    return i < len && m[i] == ',';
 }
 
 
@@ -91,6 +97,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         uint64_t connId;
         uint64_t connectedTimestamp;
         std::string ipAddr;
+        uint64_t lastShedNoticeUs = 0;
         struct Stats {
             uint64_t bytesUp = 0;
             uint64_t bytesUpCompressed = 0;
@@ -381,7 +388,14 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         c.stats.bytesDown += length;
         c.stats.bytesDownCompressed += compressedSize;
 
-        if (looksLikeEventMessage(message, length) && wseventflood::shed(c.ipAddr)) return;
+        if (looksLikeEventMessage(message, length) && wseventflood::shed(c.ipAddr)) {
+            const uint64_t now = hoytech::curr_time_us();
+            if (c.lastShedNoticeUs == 0 || now - c.lastShedNoticeUs >= 10'000'000) {
+                c.lastShedNoticeUs = now;
+                sendNoticeError(c.connId, "rate-limited: too many events, slow down");
+            }
+            return;
+        }
 
         tpIngester.dispatch(c.connId, MsgIngester{MsgIngester::ClientMessage{c.connId, c.ipAddr, std::string(message, length)}});
     });

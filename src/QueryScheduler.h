@@ -26,6 +26,17 @@ struct QueryScheduler : NonCopyable {
     bool addSub(lmdb::txn &txn, Subscription &&sub) {
         addSubError.clear();
         sub.latestEventId = getMostRecentLevId(txn);
+
+        // Cheap limit check before any ephemeral snapshot work. Replacing an
+        // existing subId is always allowed; otherwise reject early when the
+        // connection is full.
+        auto connIt = conns.find(sub.connId);
+        const bool replacing = connIt != conns.end() && connIt->second.find(sub.subId) != connIt->second.end();
+        if (!replacing && connIt != conns.end() && connIt->second.size() >= cfg().relay__maxSubsPerConnection) {
+            addSubError = "too many concurrent REQs";
+            return false;
+        }
+
         if (ephemeralStore) {
             try {
                 sub.ephemeralPin = ephemeralStore->pin(

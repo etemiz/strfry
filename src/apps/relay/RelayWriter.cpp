@@ -95,6 +95,9 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
             // already performed the normal duplicate and deletion-tombstone checks.
             // Same-batch deletions are applied before any publication is dispatched,
             // so a target is never briefly exposed and then withdrawn.
+            // Keep allocation/unexpected failures contained: losing the writer
+            // thread must not take down the relay.
+            try {
             struct RamDeletion {
                 std::string id;
                 std::string pubkey;
@@ -198,6 +201,17 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                     lastRamEvictionLog = now;
                 }
             }
+            } catch (const std::exception &e) {
+                LE << "RAM ephemeral processing error: " << e.what();
+                for (auto &newEvent : newEvents) {
+                    if (newEvent.status == EventWriteStatus::MemoryPending) newEvent.status = EventWriteStatus::MemoryFull;
+                }
+            } catch (...) {
+                LE << "RAM ephemeral processing error: unknown exception";
+                for (auto &newEvent : newEvents) {
+                    if (newEvent.status == EventWriteStatus::MemoryPending) newEvent.status = EventWriteStatus::MemoryFull;
+                }
+            }
 
             // Log
 
@@ -219,6 +233,8 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                 } else if (newEvent.status == EventWriteStatus::Duplicate) {
                     message = "duplicate: have this event";
                     written = true;
+                } else if (newEvent.status == EventWriteStatus::MemoryPending) {
+                    message = "memory-limit: ephemeral processing failed";
                 } else if (newEvent.status == EventWriteStatus::MemoryFull) {
                     message = "memory-limit: ephemeral event exceeds the configured memory budget";
                 } else if (newEvent.status == EventWriteStatus::JournalFull) {

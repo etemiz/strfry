@@ -774,6 +774,32 @@ void testKindIndexMaintenance() {
     expectSeqs(capture(0), {5});
 }
 
+void testAuthorAndTagIndexedCapture() {
+    EphemeralStore store;
+    auto eventA = makeEvent(1, 100, 20'000, 0x11, {{'e', bytes32(0xAA)}});
+    auto eventB = makeEvent(2, 200, 20'000, 0x22, {{'e', bytes32(0xBB)}});
+    auto eventC = makeEvent(3, 300, 20'001, 0x11, {{'p', bytes32(0xCC)}});
+    add(store, eventA);
+    add(store, eventB);
+    add(store, eventC);
+
+    auto authorGroup = makeFilterGroup("[{\"authors\":[\"" + to_hex(eventA.pubkey) + "\"],\"limit\":10}]");
+    auto authorPin = store.pin(&authorGroup);
+    expectSeqs(authorPin->query(0, authorGroup.filters[0], 10), {3, 1});
+    CHECK(authorPin->capturedEntryCount() == 2);
+
+    auto tagGroup = makeFilterGroup("[{\"#e\":[\"" + to_hex(bytes32(0xBB)) + "\"],\"limit\":10}]");
+    auto tagPin = store.pin(&tagGroup);
+    expectSeqs(tagPin->query(0, tagGroup.filters[0], 10), {2});
+    CHECK(tagPin->capturedEntryCount() == 1);
+
+    auto nonEphemeralGroup = makeFilterGroup("[{\"kinds\":[1],\"limit\":10}]");
+    auto nonEphemeralPin = store.pin(&nonEphemeralGroup);
+    CHECK(nonEphemeralPin->query(0, nonEphemeralGroup.filters[0], 10).empty());
+    CHECK(nonEphemeralPin->capturedEntryCount() == 0);
+    CHECK(store.validateInvariants());
+}
+
 void testFilterAwarePinGlobalDedup() {
     EphemeralStore store;
     auto event1 = makeEvent(1, 100);
@@ -1396,6 +1422,7 @@ int main() {
         {"filter-aware pin snapshots", testFilterAwarePinSnapshots},
         {"kind-indexed filter capture", testKindIndexedFilterCapture},
         {"kind index maintenance", testKindIndexMaintenance},
+        {"author and tag indexed capture", testAuthorAndTagIndexedCapture},
         {"filter-aware pin global dedup", testFilterAwarePinGlobalDedup},
         {"filter-aware pin empty and handoff", testFilterAwarePinEmptyAndHandoff},
         {"captured entry bounds", testCapturedEntryBounds},
