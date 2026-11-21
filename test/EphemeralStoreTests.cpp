@@ -973,6 +973,60 @@ void testJournalAdmissionBound() {
     CHECK(store.validateInvariants());
 }
 
+void testJournalByteBound() {
+    EphemeralStore store;
+    auto pin = store.pin();
+    auto eventA = makeEvent(1, 100);
+    auto eventB = makeEvent(2, 200);
+    const uint64_t eventABytes = chargedBytes(eventA);
+
+    auto resultA = store.insert(eventA.packed, eventA.json, 1, unlimited, unlimited, unlimited, eventABytes);
+    CHECK(resultA.status == EphemeralStore::InsertStatus::Inserted);
+    CHECK(store.journalSize() == 1);
+    CHECK(store.journalByteSize() == eventABytes);
+    CHECK(store.validateInvariants());
+
+    auto blocked = store.insert(eventB.packed, eventB.json, 1, unlimited, unlimited, unlimited, eventABytes);
+    CHECK(blocked.status == EphemeralStore::InsertStatus::JournalFull);
+    CHECK(store.journalSize() == 1);
+    CHECK(store.journalByteSize() == eventABytes);
+    CHECK(store.highWaterMark() == 1);
+    CHECK(store.validateInvariants());
+
+    pin.reset();
+    CHECK(store.journalSize() == 0);
+    CHECK(store.journalByteSize() == 0);
+    auto resultB = store.insert(eventB.packed, eventB.json, 1, unlimited, unlimited, unlimited, 0);
+    CHECK(resultB.status == EphemeralStore::InsertStatus::Inserted);
+    CHECK(store.validateInvariants());
+}
+
+void testInFlightCost() {
+    EphemeralStore store;
+    auto eventA = makeEvent(1, 100);
+    auto eventB = makeEvent(2, 200);
+
+    auto resultA = store.insert(eventA.packed, eventA.json, 1, unlimited, unlimited, 2, unlimited, 2);
+    CHECK(resultA.status == EphemeralStore::InsertStatus::Inserted);
+    CHECK(store.inFlightCount() == 2);
+
+    auto blocked = store.insert(eventB.packed, eventB.json, 1, unlimited, unlimited, 2, unlimited, 1);
+    CHECK(blocked.status == EphemeralStore::InsertStatus::Backpressure);
+    CHECK(store.inFlightCount() == 2);
+
+    store.completeInFlight();
+    CHECK(store.inFlightCount() == 1);
+    store.completeInFlight();
+    CHECK(store.inFlightCount() == 0);
+
+    auto resultB = store.insert(eventB.packed, eventB.json, 1, unlimited, unlimited, 2, unlimited, 1);
+    CHECK(resultB.status == EphemeralStore::InsertStatus::Inserted);
+    CHECK(store.inFlightCount() == 1);
+    store.completeInFlight();
+    CHECK(store.inFlightCount() == 0);
+    CHECK(store.validateInvariants());
+}
+
 void testInFlightAdmissionBound() {
     EphemeralStore store;
     auto eventA = makeEvent(1, 100);
@@ -1346,7 +1400,9 @@ int main() {
         {"filter-aware pin empty and handoff", testFilterAwarePinEmptyAndHandoff},
         {"captured entry bounds", testCapturedEntryBounds},
         {"journal admission bound", testJournalAdmissionBound},
+        {"journal byte bound", testJournalByteBound},
         {"in-flight admission bound", testInFlightAdmissionBound},
+        {"in-flight cost accounting", testInFlightCost},
         {"filter-aware pin 100k benchmark", benchmarkFilterAwarePin100k},
         {"concurrent readers, writer, and expiry", testConcurrentReadersWriterAndExpiry},
         {"concurrent pins, insert, evict, and release", testConcurrentPinsInsertEvictAndRelease},

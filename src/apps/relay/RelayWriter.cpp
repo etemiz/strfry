@@ -2,6 +2,7 @@
 
 #include "PluginEventSifter.h"
 
+#include <algorithm>
 #include <chrono>
 
 
@@ -143,7 +144,9 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                     cfg().events__ephemeralEventsMaxCount,
                     cfg().events__ephemeralEventsMaxBytes,
                     cfg().events__ephemeralMaxJournalEntries,
-                    cfg().events__ephemeralMaxInFlight
+                    cfg().events__ephemeralMaxInFlight,
+                    cfg().events__ephemeralMaxJournalBytes,
+                    std::max<uint64_t>(1, cfg().relay__numThreads__reqMonitor)
                 );
                 ramEvictionsSinceLog += result.evictedCount;
 

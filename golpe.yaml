@@ -149,7 +149,7 @@ config:
     default: 100000
   - name: events__ephemeralEventsMaxBytes
     desc: "Maximum charged bytes retained by the relay-process ephemeral memory store"
-    default: 268435456
+    default: 8589934592
   - name: events__ephemeralMaxQueryCapturedEntries
     desc: "Maximum entries captured by one ephemeral REQ snapshot"
     default: 1000000
@@ -159,8 +159,11 @@ config:
   - name: events__ephemeralMaxJournalEntries
     desc: "Maximum publications retained by the ephemeral handoff journal"
     default: 100000
+  - name: events__ephemeralMaxJournalBytes
+    desc: "Maximum charged bytes retained by the ephemeral handoff journal"
+    default: 1073741824
   - name: events__ephemeralMaxInFlight
-    desc: "Maximum accepted RAM publications not yet processed by every ReqMonitor"
+    desc: "Maximum pending ReqMonitor deliveries for accepted RAM publications"
     default: 10000
   - name: events__maxNumTags
     desc: "Maximum number of tags allowed"

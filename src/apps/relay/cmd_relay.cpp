@@ -24,6 +24,10 @@ static void checkConfig() {
     if (cfg().events__ephemeralEventsMaxCount == 0 || cfg().events__ephemeralEventsMaxBytes == 0) {
         LW << "ephemeralEventsMaxCount or ephemeralEventsMaxBytes is zero: new ephemeral events will be rejected";
     }
+
+    if (cfg().events__ephemeralMaxInFlight < cfg().relay__numThreads__reqMonitor) {
+        LW << "ephemeralMaxInFlight is smaller than numThreads.reqMonitor: new ephemeral events will always be backpressured";
+    }
 }
 
 

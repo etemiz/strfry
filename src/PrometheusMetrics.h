@@ -123,6 +123,7 @@ public:
     std::atomic<uint64_t> ephemeralStorePins{0};
     std::atomic<uint64_t> ephemeralStorePinnedEntries{0};
     std::atomic<uint64_t> ephemeralStoreJournalEntries{0};
+    std::atomic<uint64_t> ephemeralStoreJournalBytes{0};
     std::atomic<uint64_t> ephemeralStoreInFlight{0};
 
     // Relay writer/ingester timing
@@ -177,6 +178,9 @@ public:
         out << "# HELP nostr_ephemeral_store_journal_entries Publications retained for query handoff\n";
         out << "# TYPE nostr_ephemeral_store_journal_entries gauge\n";
         out << "nostr_ephemeral_store_journal_entries " << ephemeralStoreJournalEntries.load() << "\n";
+        out << "# HELP nostr_ephemeral_store_journal_bytes Charged bytes retained for query handoff\n";
+        out << "# TYPE nostr_ephemeral_store_journal_bytes gauge\n";
+        out << "nostr_ephemeral_store_journal_bytes " << ephemeralStoreJournalBytes.load() << "\n";
         out << "# HELP nostr_ephemeral_store_inflight Publications not processed by every ReqMonitor\n";
         out << "# TYPE nostr_ephemeral_store_inflight gauge\n";
         out << "nostr_ephemeral_store_inflight " << ephemeralStoreInFlight.load() << "\n";

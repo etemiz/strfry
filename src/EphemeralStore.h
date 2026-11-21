@@ -187,7 +187,9 @@ class EphemeralStore {
 
     InsertResult insert(std::string packedStr, std::string jsonStr, uint64_t maxEvents, uint64_t maxBytes,
                         uint64_t maxJournalEntries = std::numeric_limits<uint64_t>::max(),
-                        uint64_t maxInFlight = std::numeric_limits<uint64_t>::max()) {
+                        uint64_t maxInFlight = std::numeric_limits<uint64_t>::max(),
+                        uint64_t maxJournalBytes = std::numeric_limits<uint64_t>::max(),
+                        uint64_t inFlightCost = 1) {
         PackedEventView newEvent(packedStr);
         const uint64_t kind = newEvent.kind();
         if (kind < 20'000 || kind >= 30'000) throw herr("non-ephemeral kind for EphemeralStore");
@@ -207,8 +209,17 @@ class EphemeralStore {
             return {InsertStatus::TooLarge, nullptr, 0};
         }
 
-        if (!pinCounts.empty() && journal.size() >= maxJournalEntries) return {InsertStatus::JournalFull, nullptr, 0};
-        if (inFlight >= maxInFlight) return {InsertStatus::Backpressure, nullptr, 0};
+        if (inFlightCost == 0) inFlightCost = 1;
+
+        if (!pinCounts.empty()) {
+            if (journal.size() >= maxJournalEntries) return {InsertStatus::JournalFull, nullptr, 0};
+            if (chargedBytes > maxJournalBytes || journalBytes > maxJournalBytes - chargedBytes) {
+                return {InsertStatus::JournalFull, nullptr, 0};
+            }
+        }
+        if (inFlight > maxInFlight || inFlightCost > maxInFlight - inFlight) {
+            return {InsertStatus::Backpressure, nullptr, 0};
+        }
 
         if (highWater == std::numeric_limits<uint64_t>::max()) throw herr("EphemeralStore sequence exhausted");
         const uint64_t seq = highWater + 1;
@@ -226,8 +237,11 @@ class EphemeralStore {
         byKind[kind].emplace(std::make_pair(createdAt, seq), seq);
         totalBytes += entry->chargedBytes;
         highWater = seq;
-        if (!pinCounts.empty()) journal.emplace(seq, entry);
-        inFlight++;
+        if (!pinCounts.empty()) {
+            journal.emplace(seq, entry);
+            journalBytes += entry->chargedBytes;
+        }
+        inFlight += inFlightCost;
         updateMetrics();
 
         return {InsertStatus::Inserted, std::move(entry), evictedCount};
@@ -303,6 +317,11 @@ class EphemeralStore {
     size_t journalSize() const {
         std::shared_lock lock(mutex);
         return journal.size();
+    }
+
+    uint64_t journalByteSize() const {
+        std::shared_lock lock(mutex);
+        return journalBytes;
     }
 
     uint64_t inFlightCount() const {
@@ -448,19 +467,22 @@ class EphemeralStore {
         }
 
         if (pinCounts.empty()) {
-            if (!journal.empty() || pinnedEntries != 0) return false;
+            if (!journal.empty() || journalBytes != 0 || pinnedEntries != 0) return false;
         } else {
             // Every publication after the earliest live cutoff must be retained,
             // including publications that have already been evicted from residents.
             uint64_t expectedSeq = pinCounts.begin()->first;
+            uint64_t expectedJournalBytes = 0;
             for (const auto &[seq, entry] : journal) {
                 if (seq != expectedSeq + 1 || !entry || entry->seq != seq) return false;
                 if (entry->createdAt != entry->packed().created_at() || entry->packed().id().size() != 32) return false;
                 auto residentIt = bySeq.find(seq);
                 if (residentIt != bySeq.end() && residentIt->second != entry) return false;
                 expectedSeq = seq;
+                expectedJournalBytes += entry->chargedBytes;
             }
             if (expectedSeq != highWater) return false;
+            if (expectedJournalBytes != journalBytes) return false;
         }
 
         return true;
@@ -476,6 +498,7 @@ class EphemeralStore {
         metrics.ephemeralStorePins.store(pinCount, std::memory_order_relaxed);
         metrics.ephemeralStorePinnedEntries.store(pinnedEntries, std::memory_order_relaxed);
         metrics.ephemeralStoreJournalEntries.store(journal.size(), std::memory_order_relaxed);
+        metrics.ephemeralStoreJournalBytes.store(journalBytes, std::memory_order_relaxed);
         metrics.ephemeralStoreInFlight.store(inFlight, std::memory_order_relaxed);
     }
 
@@ -567,11 +590,14 @@ class EphemeralStore {
     void pruneJournalLocked() {
         if (pinCounts.empty()) {
             journal.clear();
+            journalBytes = 0;
             return;
         }
 
         const uint64_t earliestCutoff = pinCounts.begin()->first;
-        journal.erase(journal.begin(), journal.upper_bound(earliestCutoff));
+        auto end = journal.upper_bound(earliestCutoff);
+        for (auto it = journal.begin(); it != end; ++it) journalBytes -= it->second->chargedBytes;
+        journal.erase(journal.begin(), end);
     }
 
     void removeSeqLocked(uint64_t seq) {
@@ -604,6 +630,7 @@ class EphemeralStore {
     std::map<uint64_t, EntryPtr> journal;
     uint64_t highWater = 0;
     uint64_t totalBytes = 0;
+    uint64_t journalBytes = 0;
     uint64_t pinnedEntries = 0;
     uint64_t inFlight = 0;
 };
