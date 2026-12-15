@@ -230,6 +230,7 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                         LI << "Inserted event. id=" << eventIdHex << " levId=" << newEvent.levId;
                     }
                     written = true;
+                    if (!newEvent.warningMsg.empty()) message = newEvent.warningMsg;
                 } else if (newEvent.status == EventWriteStatus::Duplicate) {
                     message = "duplicate: have this event";
                     written = true;
@@ -272,6 +273,7 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                 if (res == PluginEventSifterResult::Accept) {
                     newEvents.emplace_back(std::move(msg->packedStr), std::move(msg->jsonStr), msg);
                     newEvents.back().acceptedOrder = ++nextAcceptedOrder;
+                    newEvents.back().warningMsg = std::move(okMsg);
                 } else {
                     PackedEventView packed(msg->packedStr);
                     auto eventIdHex = to_hex(packed.id());

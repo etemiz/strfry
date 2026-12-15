@@ -81,6 +81,7 @@ struct EventToWrite {
     uint64_t ephemeralSeq = 0;
     uint64_t acceptedOrder = 0;
     bool ephemeralDeleted = false;
+    std::string warningMsg;
 
     EventToWrite() {}
 
