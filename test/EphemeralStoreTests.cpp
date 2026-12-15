@@ -797,6 +797,31 @@ void testAuthorAndTagIndexedCapture() {
     auto nonEphemeralPin = store.pin(&nonEphemeralGroup);
     CHECK(nonEphemeralPin->query(0, nonEphemeralGroup.filters[0], 10).empty());
     CHECK(nonEphemeralPin->capturedEntryCount() == 0);
+
+    auto eventD = makeEvent(4, 400, 20'002, 0x33,
+                            {{'d', "profile"}, {'t', "news"}, {'q', "quote1"}, {'a', "addr1"}});
+    auto eventE = makeEvent(5, 500, 20'003, 0x44, {{'x', "misc"}});
+    add(store, eventD);
+    add(store, eventE);
+    CHECK(store.validateInvariants());
+
+    auto checkTag = [&](const std::string &tag, const std::string &value, uint64_t expectedSeq) {
+        auto group = makeFilterGroup("[{\"" + tag + "\":[\"" + value + "\"],\"limit\":10}]");
+        auto pin = store.pin(&group);
+        expectSeqs(pin->query(0, group.filters[0], 10), {expectedSeq});
+        CHECK(pin->capturedEntryCount() == 1);
+    };
+    checkTag("#d", "profile", 4);
+    checkTag("#t", "news", 4);
+    checkTag("#q", "quote1", 4);
+    checkTag("#a", "addr1", 4);
+    checkTag("#x", "misc", 5);
+
+    CHECK(store.remove(eventD.id));
+    CHECK(store.validateInvariants());
+    auto dAfterRemove = makeFilterGroup("[{\"#d\":[\"profile\"],\"limit\":10}]");
+    auto dRemovePin = store.pin(&dAfterRemove);
+    CHECK(dRemovePin->capturedEntryCount() == 0);
     CHECK(store.validateInvariants());
 }
 

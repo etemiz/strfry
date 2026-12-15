@@ -558,7 +558,8 @@ class EphemeralStore {
     }
 
     static bool isIndexedTag(char tag) {
-        return tag == 'e' || tag == 'p' || tag == 'E' || tag == 'P';
+        return tag == 'e' || tag == 'p' || tag == 'E' || tag == 'P' ||
+               tag == 'd' || tag == 't' || tag == 'q' || tag == 'a';
     }
 
     static std::string tagIndexKey(char tag, std::string_view value) {
