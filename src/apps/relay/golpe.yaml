@@ -107,6 +107,10 @@ config:
     desc: "Maintain a sliding window buffer for each connection. Improves compression, but uses more memory"
     default: true
     noReload: true
+  - name: relay__compression__fanoutEvents
+    desc: "Compress live EVENT fanout frames. Disable to trade bandwidth for lower websocket thread CPU"
+    default: true
+    noReload: true
 
   - name: relay__logging__dumpInAll
     desc: "Dump all incoming messages"

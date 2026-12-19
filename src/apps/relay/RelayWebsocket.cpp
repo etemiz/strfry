@@ -8,6 +8,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <cstring>
+#include <deque>
 
 // Cheap raw EVENT ingress shedding for per-IP flood protection. A single IP
 // sending huge EVENT frames is dropped before JSON parsing. The global budget
@@ -401,27 +402,46 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     });
 
 
-    std::function<void()> asyncCb = [&]{
-        auto newMsgs = thr.inbox.pop_all_no_wait();
+    constexpr size_t kMaxMsgsPerTick = 32;
+    constexpr size_t kMaxFramesPerTick = 1024;
+    std::deque<MsgWebsocket> pendingOutbox;
 
-        auto doSend = [&](uint64_t connId, std::string_view payload, uWS::OpCode opCode){
+    std::function<void()> asyncCb = [&]{
+        if (pendingOutbox.empty()) {
+            auto newMsgs = thr.inbox.pop_all_no_wait();
+            pendingOutbox.swap(newMsgs);
+        }
+
+        const bool compressFanoutEvents = cfg().relay__compression__fanoutEvents;
+
+        auto doSend = [&](uint64_t connId, std::string_view payload, uWS::OpCode opCode, bool compress){
             auto it = connIdToConnection.find(connId);
             if (it == connIdToConnection.end()) return;
             auto &c = *it->second;
 
             size_t compressedSize;
             auto cb = [](uWS::WebSocket<uWS::SERVER> *webSocket, void *data, bool cancelled, void *reserved){};
-            c.websocket->send(payload.data(), payload.size(), opCode, cb, nullptr, true, &compressedSize);
+            c.websocket->send(payload.data(), payload.size(), opCode, cb, nullptr, compress, &compressedSize);
             c.stats.bytesUp += payload.size();
             c.stats.bytesUpCompressed += compressedSize;
         };
 
-        for (auto &newMsg : newMsgs) {
+        size_t processedMsgs = 0;
+        size_t processedFrames = 0;
+        while (!pendingOutbox.empty() && processedMsgs < kMaxMsgsPerTick && processedFrames < kMaxFramesPerTick) {
+            auto &newMsg = pendingOutbox.front();
+            processedMsgs++;
+            processedFrames++;
+
             if (auto msg = std::get_if<MsgWebsocket::Send>(&newMsg.msg)) {
-                doSend(msg->connId, msg->payload, uWS::OpCode::TEXT);
+                doSend(msg->connId, msg->payload, uWS::OpCode::TEXT, true);
             } else if (auto msg = std::get_if<MsgWebsocket::SendBinary>(&newMsg.msg)) {
-                doSend(msg->connId, msg->payload, uWS::OpCode::BINARY);
+                doSend(msg->connId, msg->payload, uWS::OpCode::BINARY, true);
             } else if (auto msg = std::get_if<MsgWebsocket::SendEventToBatch>(&newMsg.msg)) {
+                processedFrames += msg->list.size();
+                if (!msg->list.empty()) {
+                    PrometheusMetrics::getInstance().nostrRelayMessages.inc("EVENT", msg->list.size());
+                }
                 tempBuf.reserve(13 + MAX_SUBID_SIZE + msg->evJson.size());
                 tempBuf.resize(10 + MAX_SUBID_SIZE);
                 tempBuf += "\",";
@@ -429,18 +449,23 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                 tempBuf += "]";
 
                 for (auto &item : msg->list) {
-                    PROM_INC_RELAY_MSG("EVENT");
                     auto subIdSv = item.subId.sv();
                     auto *p = tempBuf.data() + MAX_SUBID_SIZE - subIdSv.size();
                     memcpy(p, "[\"EVENT\",\"", 10);
                     memcpy(p + 10, subIdSv.data(), subIdSv.size());
-                    doSend(item.connId, std::string_view(p, 13 + subIdSv.size() + msg->evJson.size()), uWS::OpCode::TEXT);
+                    doSend(item.connId, std::string_view(p, 13 + subIdSv.size() + msg->evJson.size()), uWS::OpCode::TEXT, compressFanoutEvents);
                 }
             } else if (std::get_if<MsgWebsocket::GracefulShutdown>(&newMsg.msg)) {
                 LW << "Initiating graceful shutdown: " << connIdToConnection.size() << " connections remaining";
                 gracefulShutdown = true;
                 hubGroup->stopListening();
             }
+
+            pendingOutbox.pop_front();
+        }
+
+        if (!pendingOutbox.empty()) {
+            hubTrigger->send();
         }
     };
 
