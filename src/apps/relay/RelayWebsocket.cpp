@@ -34,9 +34,12 @@ namespace wseventflood {
     }
 
     // returns true if this EVENT should be shed.
-    static bool shed(const std::string &ip) {
-        const bool ipCap = cfg().relay__maxEventPerIPPerDecaSec > 0;
-        if (!ipCap) return false;
+    static bool shed(const std::string &ip, bool highWot) {
+        uint64_t limit = (uint64_t)cfg().relay__maxEventPerIPPerDecaSec;
+        if (highWot && cfg().relay__maxEventPerHighWotPerDecaSec > 0) {
+            limit = (uint64_t)cfg().relay__maxEventPerHighWotPerDecaSec;
+        }
+        if (limit == 0) return false;
         if (isLoopbackIP(ip)) return false; // local health checks
         const uint64_t win = hoytech::curr_time_us() / 10'000'000;
         std::lock_guard<std::mutex> lock(mtx);
@@ -50,7 +53,7 @@ namespace wseventflood {
         auto &w = perIP[ip];
         if (w.windowStart != win) { w.windowStart = win; w.count = 0; }
         w.count++;
-        return w.count > (uint64_t)cfg().relay__maxEventPerIPPerDecaSec;
+        return w.count > limit;
     }
 }
 
@@ -58,7 +61,7 @@ static void skipJsonWhitespace(const char *m, size_t len, size_t &i) {
     while (i < len && (m[i] == ' ' || m[i] == '\t' || m[i] == '\r' || m[i] == '\n')) i++;
 }
 
-static bool looksLikeEventMessage(const char *m, size_t len) {
+static bool looksLikeCommandMessage(const char *m, size_t len, const char *command) {
     size_t i = 0;
     skipJsonWhitespace(m, len, i);
     if (i >= len || m[i] != '[') return false;
@@ -66,13 +69,23 @@ static bool looksLikeEventMessage(const char *m, size_t len) {
     skipJsonWhitespace(m, len, i);
     if (i >= len || m[i] != '"') return false;
     i++;
-    static const char command[] = "EVENT";
-    if (len - i < sizeof(command) - 1 || memcmp(m + i, command, sizeof(command) - 1) != 0) return false;
-    i += sizeof(command) - 1;
+    const size_t commandLen = strlen(command);
+    if (len - i < commandLen || memcmp(m + i, command, commandLen) != 0) return false;
+    i += commandLen;
     if (i >= len || m[i] != '"') return false;
     i++;
     skipJsonWhitespace(m, len, i);
     return i < len && m[i] == ',';
+}
+
+static bool looksLikeEventMessage(const char *m, size_t len) {
+    return looksLikeCommandMessage(m, len, "EVENT");
+}
+
+static bool looksLikeActiveClientMessage(const char *m, size_t len) {
+    return looksLikeCommandMessage(m, len, "REQ") ||
+           looksLikeCommandMessage(m, len, "COUNT") ||
+           looksLikeEventMessage(m, len);
 }
 
 
@@ -99,6 +112,8 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         uint64_t connectedTimestamp;
         std::string ipAddr;
         uint64_t lastShedNoticeUs = 0;
+        bool sawNostrMsg = false;
+        std::shared_ptr<std::atomic<bool>> authHighWot = std::make_shared<std::atomic<bool>>(false);
         struct Stats {
             uint64_t bytesUp = 0;
             uint64_t bytesUpCompressed = 0;
@@ -348,6 +363,13 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
            << " sliding=" << (compSlidingWindow ? 'Y' : 'N')
         ;
 
+        if (!wseventflood::isLoopbackIP(c->ipAddr)) {
+            PrometheusMetrics::getInstance().wsConnections.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (cfg().relay__auth__enabled && cfg().relay__auth__serviceUrl.size() > 0) {
+            tpIngester.dispatch(connId, MsgIngester{MsgIngester::NewConn{connId, c->authHighWot}});
+        }
+
         if (cfg().relay__enableTcpKeepalive) {
             int optval = 1;
             if (setsockopt(ws->getFd(), SOL_SOCKET, SO_KEEPALIVE, &optval, sizeof(optval))) {
@@ -389,7 +411,14 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         c.stats.bytesDown += length;
         c.stats.bytesDownCompressed += compressedSize;
 
-        if (looksLikeEventMessage(message, length) && wseventflood::shed(c.ipAddr)) {
+        if (!c.sawNostrMsg && looksLikeActiveClientMessage(message, length)) {
+            c.sawNostrMsg = true;
+            if (!wseventflood::isLoopbackIP(c.ipAddr)) {
+                PrometheusMetrics::getInstance().wsActiveConnections.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        if (looksLikeEventMessage(message, length) && wseventflood::shed(c.ipAddr, c.authHighWot->load(std::memory_order_relaxed))) {
             const uint64_t now = hoytech::curr_time_us();
             if (c.lastShedNoticeUs == 0 || now - c.lastShedNoticeUs >= 10'000'000) {
                 c.lastShedNoticeUs = now;

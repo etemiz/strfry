@@ -126,6 +126,13 @@ public:
     std::atomic<uint64_t> ephemeralStoreJournalBytes{0};
     std::atomic<uint64_t> ephemeralStoreInFlight{0};
 
+    // NIP-42 AUTH adoption probe (aggregate only; no IPs/pubkeys)
+    std::atomic<uint64_t> wsConnections{0};
+    std::atomic<uint64_t> wsActiveConnections{0};
+    std::atomic<uint64_t> authChallenges{0};
+    std::atomic<uint64_t> authSuccess{0};
+    std::atomic<uint64_t> authFail{0};
+
     // Relay writer/ingester timing
     Histogram writerPluginSeconds;   // writePolicy plugin RTT, per offered EVENT
     Histogram writerWriteSeconds;    // writeEvents() + LMDB commit per flush
@@ -184,6 +191,22 @@ public:
         out << "# HELP nostr_ephemeral_store_inflight Publications not processed by every ReqMonitor\n";
         out << "# TYPE nostr_ephemeral_store_inflight gauge\n";
         out << "nostr_ephemeral_store_inflight " << ephemeralStoreInFlight.load() << "\n";
+
+        out << "# HELP nostr_ws_connections_total WebSocket connections (loopback excluded)\n";
+        out << "# TYPE nostr_ws_connections_total counter\n";
+        out << "nostr_ws_connections_total " << wsConnections.load() << "\n";
+        out << "# HELP nostr_ws_active_connections_total Connections that sent at least one REQ/COUNT/EVENT (loopback excluded)\n";
+        out << "# TYPE nostr_ws_active_connections_total counter\n";
+        out << "nostr_ws_active_connections_total " << wsActiveConnections.load() << "\n";
+        out << "# HELP nostr_auth_challenges_total NIP-42 AUTH challenges sent\n";
+        out << "# TYPE nostr_auth_challenges_total counter\n";
+        out << "nostr_auth_challenges_total " << authChallenges.load() << "\n";
+        out << "# HELP nostr_auth_success_total Successful NIP-42 AUTH commands\n";
+        out << "# TYPE nostr_auth_success_total counter\n";
+        out << "nostr_auth_success_total " << authSuccess.load() << "\n";
+        out << "# HELP nostr_auth_fail_total Failed NIP-42 AUTH commands\n";
+        out << "# TYPE nostr_auth_fail_total counter\n";
+        out << "nostr_auth_fail_total " << authFail.load() << "\n";
         
 
         // Writer/ingester timing

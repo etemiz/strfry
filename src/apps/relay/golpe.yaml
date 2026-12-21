@@ -21,6 +21,12 @@ config:
   - name: relay__auth__serviceUrl
     desc: "External relay URL (beginning with wss://). Required in order to validate challenge responses."
     default: ""
+  - name: relay__auth__wotDbPath
+    desc: "Read-only comp3 WoT LMDB directory (sub-db tru); empty disables high-WoT AUTH classification"
+    default: ""
+  - name: relay__auth__wotHigh
+    desc: "WoT score strictly above which an AUTHed pubkey gets npub-keyed limits"
+    default: 0.01
 
   - name: relay__info__name
     desc: "NIP-11: Name of this server. Short/descriptive (< 30 characters)"
@@ -82,11 +88,17 @@ config:
   - name: relay__maxReqPerIPPerDecaSec
     desc: "Max REQ/COUNT messages per source IP per 10 second window before rate-limited (0 = disabled)"
     default: 0
+  - name: relay__maxReqPerHighWotPerDecaSec
+    desc: "Max REQ/COUNT messages per high-WoT AUTHed pubkey per 10 second window (0 = use maxReqPerIPPerDecaSec value)"
+    default: 0
   - name: relay__maxReqPerDecaSecGlobal
     desc: "Global max REQ/COUNT messages per 10 second window, load shedding for reconnect storms (0 = disabled)"
     default: 0
   - name: relay__maxEventPerIPPerDecaSec
     desc: "Max EVENT messages per source IP per 10 second window before rate-limited (0 = disabled). Sheds a distributed write flood before the single writer thread."
+    default: 0
+  - name: relay__maxEventPerHighWotPerDecaSec
+    desc: "Max EVENT messages per high-WoT AUTHed pubkey per 10 second window (0 = use maxEventPerIPPerDecaSec value)"
     default: 0
   - name: relay__maxEventPerDecaSecGlobal
     desc: "Global max EVENT messages per 10 second window, write-path load shedding (0 = disabled)"

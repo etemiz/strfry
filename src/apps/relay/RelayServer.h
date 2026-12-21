@@ -3,6 +3,7 @@
 #include <iostream>
 #include <memory>
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 
@@ -23,6 +24,7 @@
 #include "jsonParseUtils.h"
 #include "Decompressor.h"
 #include "PrometheusMetrics.h"
+#include "WotReader.h"
 
 
 
@@ -58,11 +60,16 @@ struct MsgIngester : NonCopyable {
         std::string payload;
     };
 
+    struct NewConn {
+        uint64_t connId;
+        std::shared_ptr<std::atomic<bool>> highWotFlag;
+    };
+
     struct CloseConn {
         uint64_t connId;
     };
 
-    using Var = std::variant<ClientMessage, CloseConn>;
+    using Var = std::variant<ClientMessage, NewConn, CloseConn>;
     Var msg;
     MsgIngester(Var &&msg_) : msg(std::move(msg_)) {}
 };
@@ -182,6 +189,10 @@ struct MsgNegentropy : NonCopyable {
 struct AuthStatus {
     char challenge[22];
     Bytes32 authed;
+    bool highWot = false;
+    std::string pubkHex;
+    std::string pubkKey;
+    std::shared_ptr<std::atomic<bool>> highWotFlag;
 
     AuthStatus(std::string_view c) {
         if (c.size() != 22) throw herr("challenge size not 22 bytes");
@@ -207,6 +218,7 @@ struct RelayServerCtx {
 struct RelayServer {
     uS::Async *hubTrigger = nullptr;
     EphemeralStore ephemeralStore;
+    WotReader wotReader;
 
     // Thread Pools
 

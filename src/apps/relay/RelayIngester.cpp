@@ -3,7 +3,13 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
+
+static std::string_view trimRelayUrl(std::string_view v) {
+    while (!v.empty() && v.back() == '/') v.remove_suffix(1);
+    return v;
+}
 
 // REQ flood protection - per-IP and global rate limiting for REQ/COUNT.
 // Config-gated: relay__maxReqPerIPPerDecaSec / relay__maxReqPerDecaSecGlobal (0 = disabled).
@@ -123,8 +129,16 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             // budget is enforced after verification below, so invalid
                             // or unsigned garbage cannot starve legitimate writers.
                             {
-                                const bool ipCap = cfg().relay__maxEventPerIPPerDecaSec > 0;
-                                if (ipCap && !eventflood::isLoopbackIP(msg->ipAddr)) {
+                                uint64_t eventLimit = (uint64_t)cfg().relay__maxEventPerIPPerDecaSec;
+                                std::string eventKey = msg->ipAddr;
+                                auto authIt = rsctx.connIdToAuthStatus.find(msg->connId);
+                                if (authIt != rsctx.connIdToAuthStatus.end() && authIt->second.highWot) {
+                                    eventKey = authIt->second.pubkKey;
+                                    if (cfg().relay__maxEventPerHighWotPerDecaSec > 0) {
+                                        eventLimit = (uint64_t)cfg().relay__maxEventPerHighWotPerDecaSec;
+                                    }
+                                }
+                                if (eventLimit > 0 && !eventflood::isLoopbackIP(msg->ipAddr)) {
                                     bool limited = false;
                                     const uint64_t win = hoytech::curr_time_us() / 10'000'000;
                                     {
@@ -136,10 +150,10 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                                             }
                                             eventflood::perIPWindow.windowStart = win;
                                         }
-                                        auto &w = eventflood::perIP[msg->ipAddr];
+                                        auto &w = eventflood::perIP[eventKey];
                                         if (w.windowStart != win) { w.windowStart = win; w.count = 0; }
                                         w.count++;
-                                        if (w.count > (uint64_t)cfg().relay__maxEventPerIPPerDecaSec) limited = true;
+                                        if (w.count > eventLimit) limited = true;
                                     }
                                     if (limited) {
                                         sendOKResponse(msg->connId, eventflood::idOf(arr[1]), false, "rate-limited: too many events, slow down");
@@ -174,6 +188,7 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             try {
                                 ingesterProcessAuth(rsctx, msg->connId, arr[1]);
                             } catch (std::exception &e) {
+                                PrometheusMetrics::getInstance().authFail.fetch_add(1, std::memory_order_relaxed);
                                 sendNoticeError(msg->connId, std::string("auth failed: ") + e.what());
                             }
                         } else if (cmd == "REQ" || cmd == "COUNT") {
@@ -185,6 +200,20 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             try {
                                 // Rate-limit REQ/COUNT (per-IP and global), config-gated
                                 subIdStr = jsonGetString(arr[1], "subscription id was not a string");
+
+                                std::string reqKey = msg->ipAddr;
+                                uint64_t reqLimit = (uint64_t)cfg().relay__maxReqPerIPPerDecaSec;
+                                bool highWotReq = false;
+                                std::string highWotHex;
+                                auto authIt = rsctx.connIdToAuthStatus.find(msg->connId);
+                                if (authIt != rsctx.connIdToAuthStatus.end() && authIt->second.highWot) {
+                                    reqKey = authIt->second.pubkKey;
+                                    highWotReq = true;
+                                    highWotHex = authIt->second.pubkHex;
+                                    if (cfg().relay__maxReqPerHighWotPerDecaSec > 0) {
+                                        reqLimit = (uint64_t)cfg().relay__maxReqPerHighWotPerDecaSec;
+                                    }
+                                }
 
                                 {
                                     const uint64_t win = hoytech::curr_time_us() / 10'000'000; // 10s window index
@@ -201,13 +230,17 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                                     }
                                     reqflood::global.count++;
 
-                                    auto &w = reqflood::perIP[msg->ipAddr];
+                                    auto &w = reqflood::perIP[reqKey];
                                     if (w.windowStart != win) { w.windowStart = win; w.count = 0; }
                                     w.count++;
 
-                                    if (cfg().relay__maxReqPerIPPerDecaSec > 0 && w.count > cfg().relay__maxReqPerIPPerDecaSec) {
+                                    if (reqLimit > 0 && w.count > reqLimit) {
                                         sendClosedError(msg->connId, subIdStr, "rate-limited: too many requests, slow down");
-                                        LI << "REQ per-IP rate-limit: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " count=" << w.count;
+                                        if (highWotReq) {
+                                            LI << "REQ per-pubkey rate-limit: pk=" << highWotHex << " connId=" << msg->connId << " count=" << w.count;
+                                        } else {
+                                            LI << "REQ per-IP rate-limit: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " count=" << w.count;
+                                        }
                                         continue;
                                     }
 
@@ -252,6 +285,14 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                     }
                 } catch (std::exception &e) {
                     sendNoticeError(msg->connId, std::string("bad msg: ") + e.what());
+                }
+            } else if (auto msg = std::get_if<MsgIngester::NewConn>(&newMsg.msg)) {
+                if (cfg().relay__auth__enabled && cfg().relay__auth__serviceUrl.size() > 0) {
+                    auto challenge = rsctx.challengeGenerator.get();
+                    auto inserted = rsctx.connIdToAuthStatus.emplace(msg->connId, challenge);
+                    if (inserted.second) inserted.first->second.highWotFlag = msg->highWotFlag;
+                    sendAuthChallenge(msg->connId, challenge);
+                    PrometheusMetrics::getInstance().authChallenges.fetch_add(1, std::memory_order_relaxed);
                 }
             } else if (auto msg = std::get_if<MsgIngester::CloseConn>(&newMsg.msg)) {
                 auto connId = msg->connId;
@@ -420,13 +461,14 @@ void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, co
 
     bool foundChallenge = false;
     bool foundCorrectRelayUrl = false;
+    const auto expectedRelayUrl = trimRelayUrl(cfg().relay__auth__serviceUrl);
 
     for (const auto &tagj : eventJson.at("tags").get_array()) {
         const auto &tag = tagj.get_array();
         if (tag.size() < 2) continue;
         const auto name = tag[0].as<std::string_view>();
         const auto value = tag[1].as<std::string_view>();
-        if (name == "relay" && value == cfg().relay__auth__serviceUrl) {
+        if (name == "relay" && trimRelayUrl(value) == expectedRelayUrl) {
             foundCorrectRelayUrl = true;
         } else if (name == "challenge" && value == as.challengeSv()) {
             foundChallenge = true;
@@ -438,8 +480,22 @@ void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, co
 
     // set the connection as authenticated with this pubkey
     as.authed = packed.pubkey();
+    auto pubkHex = to_hex(packed.pubkey());
+    as.pubkHex = pubkHex;
+    float wotHigh = 0.01f;
+    try {
+        wotHigh = std::stof(cfg().relay__auth__wotHigh);
+    } catch (...) {}
+    as.highWot = wotReader.isHigh(pubkHex, cfg().relay__auth__wotDbPath, wotHigh);
+    if (as.highWot) {
+        as.pubkKey = "pk:" + pubkHex;
+        if (as.highWotFlag) as.highWotFlag->store(true, std::memory_order_relaxed);
+    } else {
+        as.pubkKey.clear();
+    }
+    PrometheusMetrics::getInstance().authSuccess.fetch_add(1, std::memory_order_relaxed);
 
-    LI << "[" << connId << "] AUTHed as " << to_hex(packed.pubkey());
+    LI << "[" << connId << "] AUTHed as " << pubkHex << " highWot=" << (as.highWot ? 1 : 0);
     sendOKResponse(connId, to_hex(packed.id()), true, "successfully authenticated");
 }
 
