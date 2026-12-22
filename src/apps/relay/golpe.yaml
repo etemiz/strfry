@@ -163,6 +163,9 @@ config:
   - name: relay__negentropy__maxSyncEvents
     desc: "Maximum records that sync will process before returning an error"
     default: 1000000
+  - name: relay__negentropy__maxBufferedEvents
+    desc: "Maximum total events buffered across stateful negentropy queries per worker thread (0 = unlimited)"
+    default: 1000000
 
   - name: relay__filterValidation__enabled
     desc: "Enable strict filter validation for REQ messages"

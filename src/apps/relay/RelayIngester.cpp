@@ -88,6 +88,59 @@ namespace eventflood {
 void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
     RelayServerCtx rsctx;
 
+    struct ReqRateCheck {
+        bool allowed = true;
+        bool highWot = false;
+        bool global = false;
+        uint64_t count = 0;
+        std::string pkHex;
+    };
+
+    auto checkReqRate = [&](uint64_t connId, const std::string &ipAddr) -> ReqRateCheck {
+        ReqRateCheck check;
+
+        std::string reqKey = ipAddr;
+        uint64_t reqLimit = (uint64_t)cfg().relay__maxReqPerIPPerDecaSec;
+        auto authIt = rsctx.connIdToAuthStatus.find(connId);
+        if (authIt != rsctx.connIdToAuthStatus.end() && authIt->second.highWot) {
+            reqKey = authIt->second.pubkKey;
+            check.highWot = true;
+            check.pkHex = authIt->second.pubkHex;
+            if (cfg().relay__maxReqPerHighWotPerDecaSec > 0) {
+                reqLimit = (uint64_t)cfg().relay__maxReqPerHighWotPerDecaSec;
+            }
+        }
+
+        const uint64_t win = hoytech::curr_time_us() / 10'000'000; // 10s window index
+        std::lock_guard<std::mutex> lock(reqflood::mtx);
+
+        if (reqflood::global.windowStart != win) {
+            // prune per-IP windows unused for >60s, once per window rotation
+            for (auto it = reqflood::perIP.begin(); it != reqflood::perIP.end(); ) {
+                if (win - it->second.windowStart > 6) it = reqflood::perIP.erase(it);
+                else ++it;
+            }
+            reqflood::global.windowStart = win;
+            reqflood::global.count = 0;
+        }
+        reqflood::global.count++;
+
+        auto &w = reqflood::perIP[reqKey];
+        if (w.windowStart != win) { w.windowStart = win; w.count = 0; }
+        w.count++;
+
+        if (reqLimit > 0 && w.count > reqLimit) {
+            check.allowed = false;
+            check.count = w.count;
+        } else if (cfg().relay__maxReqPerDecaSecGlobal > 0 && reqflood::global.count > cfg().relay__maxReqPerDecaSecGlobal) {
+            check.allowed = false;
+            check.global = true;
+            check.count = reqflood::global.count;
+        }
+
+        return check;
+    };
+
     while(1) {
         auto newMsgs = thr.inbox.pop_all();
 
@@ -198,57 +251,23 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             std::string subIdStr;
 
                             try {
-                                // Rate-limit REQ/COUNT (per-IP and global), config-gated
+                                // Rate-limit REQ/COUNT/NEG (per-IP and global), config-gated
                                 subIdStr = jsonGetString(arr[1], "subscription id was not a string");
 
-                                std::string reqKey = msg->ipAddr;
-                                uint64_t reqLimit = (uint64_t)cfg().relay__maxReqPerIPPerDecaSec;
-                                bool highWotReq = false;
-                                std::string highWotHex;
-                                auto authIt = rsctx.connIdToAuthStatus.find(msg->connId);
-                                if (authIt != rsctx.connIdToAuthStatus.end() && authIt->second.highWot) {
-                                    reqKey = authIt->second.pubkKey;
-                                    highWotReq = true;
-                                    highWotHex = authIt->second.pubkHex;
-                                    if (cfg().relay__maxReqPerHighWotPerDecaSec > 0) {
-                                        reqLimit = (uint64_t)cfg().relay__maxReqPerHighWotPerDecaSec;
-                                    }
-                                }
-
-                                {
-                                    const uint64_t win = hoytech::curr_time_us() / 10'000'000; // 10s window index
-                                    std::lock_guard<std::mutex> lock(reqflood::mtx);
-
-                                    if (reqflood::global.windowStart != win) {
-                                        // prune per-IP windows unused for >60s, once per window rotation
-                                        for (auto it = reqflood::perIP.begin(); it != reqflood::perIP.end(); ) {
-                                            if (win - it->second.windowStart > 6) it = reqflood::perIP.erase(it);
-                                            else ++it;
-                                        }
-                                        reqflood::global.windowStart = win;
-                                        reqflood::global.count = 0;
-                                    }
-                                    reqflood::global.count++;
-
-                                    auto &w = reqflood::perIP[reqKey];
-                                    if (w.windowStart != win) { w.windowStart = win; w.count = 0; }
-                                    w.count++;
-
-                                    if (reqLimit > 0 && w.count > reqLimit) {
-                                        sendClosedError(msg->connId, subIdStr, "rate-limited: too many requests, slow down");
-                                        if (highWotReq) {
-                                            LI << "REQ per-pubkey rate-limit: pk=" << highWotHex << " connId=" << msg->connId << " count=" << w.count;
-                                        } else {
-                                            LI << "REQ per-IP rate-limit: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " count=" << w.count;
-                                        }
-                                        continue;
-                                    }
-
-                                    if (cfg().relay__maxReqPerDecaSecGlobal > 0 && reqflood::global.count > cfg().relay__maxReqPerDecaSecGlobal) {
+                                auto rate = checkReqRate(msg->connId, msg->ipAddr);
+                                if (!rate.allowed) {
+                                    if (rate.global) {
                                         sendClosedError(msg->connId, subIdStr, "rate-limited: server busy, retry later");
-                                        LI << "REQ global load-shed: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " global=" << reqflood::global.count;
-                                        continue;
+                                        LI << "REQ global load-shed: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " global=" << rate.count;
+                                    } else {
+                                        sendClosedError(msg->connId, subIdStr, "rate-limited: too many requests, slow down");
+                                        if (rate.highWot) {
+                                            LI << "REQ per-pubkey rate-limit: pk=" << rate.pkHex << " connId=" << msg->connId << " count=" << rate.count;
+                                        } else {
+                                            LI << "REQ per-IP rate-limit: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " count=" << rate.count;
+                                        }
                                     }
+                                    continue;
                                 }
 
                                 ingesterProcessReq(txn, rsctx, msg->connId, arr, cmd == "COUNT", subIdStr);
@@ -265,11 +284,34 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             } catch (std::exception &e) {
                                 sendNoticeError(msg->connId, std::string("bad close: ") + e.what());
                             }
-                        } else if (cmd.starts_with("NEG-")) {
+                        } else if (cmd == "NEG-OPEN" || cmd == "NEG-MSG" || cmd == "NEG-CLOSE") {
                             PROM_INC_CLIENT_MSG(cmd);
                             if (!cfg().relay__negentropy__enabled) throw herr("negentropy disabled");
 
                             try {
+                                if (cmd != "NEG-CLOSE") {
+                                    std::string subIdStr = jsonGetString(arr[1], "NEG subscription id was not a string");
+
+                                    auto rate = checkReqRate(msg->connId, msg->ipAddr);
+                                    if (!rate.allowed) {
+                                        PROM_INC_RELAY_MSG("NEG-ERR");
+                                        sendToConn(msg->connId, tao::json::to_string(tao::json::value::array({
+                                            "NEG-ERR",
+                                            subIdStr,
+                                            rate.global ? "rate-limited: server busy, retry later" : "rate-limited: too many requests, slow down"
+                                        })));
+                                        if (rate.global) {
+                                            LI << "NEG global load-shed: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " global=" << rate.count;
+                                        } else if (rate.highWot) {
+                                            LI << "NEG per-pubkey rate-limit: pk=" << rate.pkHex << " connId=" << msg->connId << " count=" << rate.count;
+                                        } else {
+                                            LI << "NEG per-IP rate-limit: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " count=" << rate.count;
+                                        }
+                                        tpNegentropy.dispatch(msg->connId, MsgNegentropy{MsgNegentropy::NegClose{msg->connId, SubId(subIdStr)}});
+                                        continue;
+                                    }
+                                }
+
                                 ingesterProcessNegentropy(txn, msg->connId, arr);
                             } catch (std::exception &e) {
                                 sendNoticeError(msg->connId, std::string("negentropy error: ") + e.what());
@@ -500,31 +542,37 @@ void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, co
 }
 
 void RelayServer::ingesterProcessNegentropy(lmdb::txn &txn, uint64_t connId, const tao::json::value &arr) {
-    const auto &subscriptionStr = jsonGetString(arr[1], "NEG-OPEN subscription id was not a string");
+    const auto &vals = arr.get_array();
 
-    if (arr.at(0) == "NEG-OPEN") {
-        if (arr.get_array().size() < 4) throw herr("negentropy query missing elements");
+    if (vals.size() < 2) throw herr("negentropy query missing elements");
+
+    const auto &cmd = jsonGetString(vals[0], "negentropy command was not a string");
+    const auto &subscriptionStr = jsonGetString(vals[1], "NEG subscription id was not a string");
+
+    if (cmd == "NEG-OPEN") {
+        if (vals.size() < 4) throw herr("negentropy query missing elements");
 
         auto maxFilterLimit = cfg().relay__negentropy__maxSyncEvents + 1;
 
-        auto filterJson = arr.at(2);
+        auto filterJson = vals[2];
+        if (!filterJson.is_object()) throw herr("negentropy filter must be an object");
 
         NostrFilterGroup filter = NostrFilterGroup::unwrapped(filterJson, maxFilterLimit);
         Subscription sub(connId, subscriptionStr, std::move(filter));
 
-        if (filterJson.is_object()) {
-            filterJson.get_object().erase("since");
-            filterJson.get_object().erase("until");
-        }
+        filterJson.get_object().erase("since");
+        filterJson.get_object().erase("until");
         std::string filterStr = tao::json::to_string(filterJson);
 
-        std::string negPayload = from_hex(jsonGetString(arr.at(3), "negentropy payload not a string"));
+        std::string negPayload = from_hex(jsonGetString(vals[3], "negentropy payload not a string"));
 
         tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::NegOpen{std::move(sub), std::move(filterStr), std::move(negPayload)}});
-    } else if (arr.at(0) == "NEG-MSG") {
-        std::string negPayload = from_hex(jsonGetString(arr.at(2), "negentropy payload not a string"));
+    } else if (cmd == "NEG-MSG") {
+        if (vals.size() < 3) throw herr("negentropy message missing elements");
+
+        std::string negPayload = from_hex(jsonGetString(vals[2], "negentropy payload not a string"));
         tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::NegMsg{connId, SubId(subscriptionStr), std::move(negPayload)}});
-    } else if (arr.at(0) == "NEG-CLOSE") {
+    } else if (cmd == "NEG-CLOSE") {
         tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::NegClose{connId, SubId(subscriptionStr)}});
     } else {
         throw herr("unknown command");

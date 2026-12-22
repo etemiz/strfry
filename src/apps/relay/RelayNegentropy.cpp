@@ -24,6 +24,14 @@ struct NegentropyViews {
 
     using ConnViews = flat_hash_map<SubId, UserView>;
     flat_hash_map<uint64_t, ConnViews> conns; // connId -> subId -> UserView
+    uint64_t totalMemoryItems = 0;
+
+    static uint64_t memoryItems(const UserView &userView) {
+        if (auto *view = std::get_if<MemoryView>(&userView)) {
+            return view->levIds.size() + view->storageVector.items.size();
+        }
+        return 0;
+    }
 
     bool addMemoryView(uint64_t connId, const SubId &subId, const std::string &initialMsg) {
         {
@@ -74,6 +82,7 @@ struct NegentropyViews {
     void removeView(uint64_t connId, const SubId &subId) {
         auto *view = findView(connId, subId);
         if (!view) return;
+        totalMemoryItems -= memoryItems(*view);
         conns[connId].erase(subId);
         if (conns[connId].empty()) conns.erase(connId);
     }
@@ -81,6 +90,10 @@ struct NegentropyViews {
     void closeConn(uint64_t connId) {
         auto f1 = conns.find(connId);
         if (f1 == conns.end()) return;
+
+        for (const auto &[subId, view] : f1->second) {
+            totalMemoryItems -= memoryItems(view);
+        }
 
         conns.erase(connId);
     }
@@ -92,7 +105,7 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
     NegentropyViews views;
 
 
-    auto handleReconcile = [&](uint64_t connId, const SubId &subId, negentropy::StorageBase &storage, const std::string &msg) {
+    auto handleReconcile = [&](uint64_t connId, const SubId &subId, negentropy::StorageBase &storage, const std::string &msg) -> bool {
         std::string resp;
 
         try {
@@ -109,10 +122,10 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
             })));
 
             views.removeView(connId, subId);
-            return;
+            return false;
         }
 
-        LI << "[" << connId << "] negentropy SEND session=" << subId.sv() << " bytesOut=" << msg.size();
+        LI << "[" << connId << "] negentropy SEND session=" << subId.sv() << " bytesOut=" << resp.size();
 
         PROM_INC_RELAY_MSG("NEG-MSG");
         sendToConn(connId, tao::json::to_string(tao::json::value::array({
@@ -120,6 +133,21 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
             subId.str(),
             to_hex(resp)
         })));
+        return true;
+    };
+
+    auto reconcileStateless = [&](uint64_t connId, const SubId &subId, const NostrFilterGroup &filterGroup, uint64_t treeId, const std::string &msg, lmdb::txn &txn) -> bool {
+        negentropy::storage::BTreeLMDB storage(txn, negentropyDbi, treeId);
+
+        if (filterGroup.filters.empty() || filterGroup.filters[0].since > filterGroup.filters[0].until) {
+            negentropy::storage::Vector emptyStorage;
+            emptyStorage.seal();
+            return handleReconcile(connId, subId, emptyStorage, msg);
+        }
+
+        const auto &f = filterGroup.filters[0];
+        negentropy::storage::SubRange subStorage(storage, negentropy::Bound(f.since), negentropy::Bound(f.until == MAX_U64 ? MAX_U64 : f.until + 1));
+        return handleReconcile(connId, subId, subStorage, msg);
     };
 
 
@@ -134,6 +162,22 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
 
         for (auto levId : levIds) {
             view->levIds.push_back(levId);
+        }
+        views.totalMemoryItems += levIds.size();
+
+        const uint64_t maxBuffered = (uint64_t)cfg().relay__negentropy__maxBufferedEvents;
+        if (maxBuffered > 0 && views.totalMemoryItems > maxBuffered) {
+            LI << "[" << sub.connId << "] negentropy QUERY buffered event limit exceeded " << maxBuffered;
+
+            PROM_INC_RELAY_MSG("NEG-ERR");
+            sendToConn(sub.connId, tao::json::to_string(tao::json::value::array({
+                "NEG-ERR",
+                sub.subId.str(),
+                "blocked: relay sync buffer full, retry later"
+            })));
+
+            views.removeView(sub.connId, sub.subId);
+            queries.removeSub(sub.connId, sub.subId);
         }
     };
 
@@ -164,6 +208,8 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
 
         std::sort(view->levIds.begin(), view->levIds.end());
 
+        const size_t pendingItems = view->levIds.size();
+
         for (auto levId : view->levIds) {
             try {
                 auto ev = lookupEventByLevId(txn, levId);
@@ -179,9 +225,11 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
 
         view->storageVector.seal();
 
-        handleReconcile(sub.connId, sub.subId, view->storageVector, view->initialMsg);
+        views.totalMemoryItems -= pendingItems - view->storageVector.items.size();
 
-        view->initialMsg = "";
+        if (handleReconcile(sub.connId, sub.subId, view->storageVector, view->initialMsg)) {
+            view->initialMsg = "";
+        }
     };
 
 
@@ -210,27 +258,25 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
                 LI << "[" << connId << "] negentropy NEW session=" << subId.sv() << " bytesIn=" << msg->negPayload.size() << " tree=" << (treeId ? std::to_string(*treeId) : "NONE");
 
                 if (treeId) {
-                    negentropy::storage::BTreeLMDB storage(txn, negentropyDbi, *treeId);
-
-                    const auto &f = msg->sub.filterGroup.filters.at(0);
-                    negentropy::storage::SubRange subStorage(storage, negentropy::Bound(f.since), negentropy::Bound(f.until == MAX_U64 ? MAX_U64 : f.until + 1));
-                    handleReconcile(connId, subId, subStorage, msg->negPayload);
-
                     if (!views.addStatelessView(connId, subId, std::move(msg->sub), *treeId)) {
                         queries.removeSub(connId, subId);
                         sendNoticeError(connId, std::string("too many concurrent NEG requests"));
+                    } else {
+                        auto *userView = views.findView(connId, subId);
+                        auto *view = userView ? std::get_if<NegentropyViews::StatelessView>(userView) : nullptr;
+                        if (view) {
+                            reconcileStateless(connId, subId, view->sub.filterGroup, *treeId, msg->negPayload, txn);
+                        }
                     }
                 } else {
                     if (!queries.addSub(txn, std::move(msg->sub))) {
-                        sendNoticeError(connId, std::string("too many concurrent REQs"));
-                    }
-
-                    if (!views.addMemoryView(connId, subId, msg->negPayload)) {
+                        sendNoticeError(connId, queries.addSubError.size() ? queries.addSubError : std::string("too many concurrent REQs"));
+                    } else if (!views.addMemoryView(connId, subId, msg->negPayload)) {
                         queries.removeSub(connId, subId);
                         sendNoticeError(connId, std::string("too many concurrent NEG requests"));
+                    } else {
+                        queries.process(txn);
                     }
-
-                    queries.process(txn);
                 }
             } else if (auto msg = std::get_if<MsgNegentropy::NegMsg>(&newMsg.msg)) {
                 auto *userView = views.findView(msg->connId, msg->subId);
@@ -254,12 +300,7 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
                     }
                     handleReconcile(msg->connId, msg->subId, view->storageVector, msg->negPayload);
                 } else if (auto *view = std::get_if<NegentropyViews::StatelessView>(userView)) {
-                    negentropy::storage::BTreeLMDB storage(txn, negentropyDbi, view->treeId);
-
-                    const auto &f = view->sub.filterGroup.filters.at(0);
-                    negentropy::storage::SubRange subStorage(storage, negentropy::Bound(f.since), negentropy::Bound(f.until == MAX_U64 ? MAX_U64 : f.until + 1));
-
-                    handleReconcile(msg->connId, msg->subId, subStorage, msg->negPayload);
+                    reconcileStateless(msg->connId, msg->subId, view->sub.filterGroup, view->treeId, msg->negPayload, txn);
                 }
             } else if (auto msg = std::get_if<MsgNegentropy::NegClose>(&newMsg.msg)) {
                 LI << "[" << msg->connId << "] negentropy CLOSE session=" << msg->subId.sv();
