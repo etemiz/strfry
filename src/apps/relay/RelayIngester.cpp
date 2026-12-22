@@ -3,12 +3,34 @@
 #include <chrono>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string_view>
 #include <unordered_map>
 
 static std::string_view trimRelayUrl(std::string_view v) {
     while (!v.empty() && v.back() == '/') v.remove_suffix(1);
     return v;
+}
+
+// tao::json::from_string recurses once per nesting level and has no depth limit,
+// so deeply nested untrusted JSON can overflow the ingester thread stack.
+static bool hasExcessiveJsonDepth(std::string_view s, int maxDepth = 32) {
+    int depth = 0;
+    bool inString = false;
+    for (size_t i = 0; i < s.size(); i++) {
+        const char c = s[i];
+        if (inString) {
+            if (c == '\\') i++;
+            else if (c == '"') inString = false;
+        } else if (c == '"') {
+            inString = true;
+        } else if (c == '[' || c == '{') {
+            if (++depth > maxDepth) return true;
+        } else if (c == ']' || c == '}') {
+            if (depth > 0) depth--;
+        }
+    }
+    return false;
 }
 
 // REQ flood protection - per-IP and global rate limiting for REQ/COUNT.
@@ -144,6 +166,18 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
         return check;
     };
 
+    auto rejectReq = [&](uint64_t connId, const std::string &subIdStr, std::string error) {
+        std::optional<SubId> subId;
+        try {
+            subId.emplace(subIdStr);
+        } catch (std::exception &) {
+            // An invalid ID cannot match an existing subscription.
+            sendClosedError(connId, subIdStr, std::move(error));
+            return;
+        }
+        tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::RemoveSub{connId, *subId, std::move(error)}});
+    };
+
     while(1) {
         auto newMsgs = thr.inbox.pop_all();
 
@@ -167,6 +201,7 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
             if (auto msg = std::get_if<MsgIngester::ClientMessage>(&newMsg.msg)) {
                 try {
                     if (msg->payload.starts_with('[')) {
+                        if (hasExcessiveJsonDepth(msg->payload)) throw herr("message nested too deeply");
                         auto payload = tao::json::from_string(msg->payload);
 
                         if (cfg().relay__logging__dumpInAll) LI << "[" << msg->connId << "] dumpInAll: " << msg->payload; 
@@ -218,7 +253,7 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                                 }
                             }
 
-                            auto eventT0 = std::chrono::steady_clock::now();
+                            PrometheusMetrics::HistTimer timer(PrometheusMetrics::getInstance().ingesterEventSeconds);
                             const size_t writerMsgsBefore = writerMsgs.size();
                             try {
                                 ingesterProcessEvent(txn, rsctx, msg->connId, msg->ipAddr, arr[1], writerMsgs);
@@ -235,17 +270,28 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                                                "rate-limited: server busy, retry later");
                                 continue;
                             }
-                            PrometheusMetrics::getInstance().ingesterEventSeconds.observe(
-                                std::chrono::duration<double>(std::chrono::steady_clock::now() - eventT0).count());
                         } else if (cmd == "AUTH") {
                             PROM_INC_CLIENT_MSG(cmd);
                             if (cfg().relay__logging__dumpInAll) LI << "[" << msg->connId << "] dumpInAuth: " << msg->payload;
+
+                            bool authLimited = false;
+                            auto authIt = rsctx.connIdToAuthStatus.find(msg->connId);
+                            if (authIt != rsctx.connIdToAuthStatus.end() &&
+                                ++authIt->second.authAttempts > 20) {
+                                authLimited = true;
+                            }
+                            if (authLimited) {
+                                sendOKResponse(msg->connId, eventflood::idOf(arr[1]), false,
+                                               "rate-limited: too many auth attempts");
+                                continue;
+                            }
 
                             try {
                                 ingesterProcessAuth(rsctx, msg->connId, arr[1]);
                             } catch (std::exception &e) {
                                 PrometheusMetrics::getInstance().authFail.fetch_add(1, std::memory_order_relaxed);
-                                sendNoticeError(msg->connId, std::string("auth failed: ") + e.what());
+                                sendOKResponse(msg->connId, eventflood::idOf(arr[1]), false,
+                                               std::string("auth failed: ") + e.what());
                             }
                         } else if (cmd == "REQ" || cmd == "COUNT") {
                             PROM_INC_CLIENT_MSG(cmd);
@@ -260,23 +306,25 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                                 auto rate = checkReqRate(msg->connId, msg->ipAddr);
                                 if (!rate.allowed) {
                                     if (rate.global) {
-                                        sendClosedError(msg->connId, subIdStr, "rate-limited: server busy, retry later");
                                         LI << "REQ global load-shed: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " global=" << rate.count;
                                     } else {
-                                        sendClosedError(msg->connId, subIdStr, "rate-limited: too many requests, slow down");
                                         if (rate.highWot) {
                                             LI << "REQ per-pubkey rate-limit: pk=" << rate.pkHex << " connId=" << msg->connId << " count=" << rate.count;
                                         } else {
                                             LI << "REQ per-IP rate-limit: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " count=" << rate.count;
                                         }
                                     }
+                                    rejectReq(msg->connId, subIdStr, rate.global ? "rate-limited: server busy, retry later" : "rate-limited: too many requests, slow down");
                                     continue;
                                 }
 
                                 ingesterProcessReq(txn, rsctx, msg->connId, arr, cmd == "COUNT", subIdStr);
                             } catch (std::exception &e) {
-                                if (subIdStr.size()) sendClosedError(msg->connId, subIdStr, std::string("bad req: ") + e.what());
-                                else sendNoticeError(msg->connId, std::string("bad req: ") + e.what());
+                                if (subIdStr.size()) {
+                                    rejectReq(msg->connId, subIdStr, std::string("bad req: ") + e.what());
+                                } else {
+                                    sendNoticeError(msg->connId, std::string("bad req: ") + e.what());
+                                }
                             }
                         } else if (cmd == "CLOSE") {
                             PROM_INC_CLIENT_MSG(cmd);
@@ -289,20 +337,18 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             }
                         } else if (cmd == "NEG-OPEN" || cmd == "NEG-MSG" || cmd == "NEG-CLOSE") {
                             PROM_INC_CLIENT_MSG(cmd);
-                            if (!cfg().relay__negentropy__enabled) throw herr("negentropy disabled");
+                            const auto &subIdStr = jsonGetString(arr[1], "NEG subscription id was not a string");
+                            const SubId subId(subIdStr);
+                            auto rejectNeg = [&](std::string error) {
+                                tpNegentropy.dispatch(msg->connId, MsgNegentropy{MsgNegentropy::NegClose{msg->connId, subId, std::move(error)}});
+                            };
 
                             try {
+                                if (!cfg().relay__negentropy__enabled) throw herr("negentropy disabled");
                                 if (cmd != "NEG-CLOSE") {
-                                    std::string subIdStr = jsonGetString(arr[1], "NEG subscription id was not a string");
-
                                     auto rate = checkReqRate(msg->connId, msg->ipAddr);
                                     if (!rate.allowed) {
-                                        PROM_INC_RELAY_MSG("NEG-ERR");
-                                        sendToConn(msg->connId, tao::json::to_string(tao::json::value::array({
-                                            "NEG-ERR",
-                                            subIdStr,
-                                            rate.global ? "rate-limited: server busy, retry later" : "rate-limited: too many requests, slow down"
-                                        })));
+                                        rejectNeg(rate.global ? "rate-limited: server busy, retry later" : "rate-limited: too many requests, slow down");
                                         if (rate.global) {
                                             LI << "NEG global load-shed: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " global=" << rate.count;
                                         } else if (rate.highWot) {
@@ -310,14 +356,16 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                                         } else {
                                             LI << "NEG per-IP rate-limit: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " count=" << rate.count;
                                         }
-                                        tpNegentropy.dispatch(msg->connId, MsgNegentropy{MsgNegentropy::NegClose{msg->connId, SubId(subIdStr)}});
                                         continue;
                                     }
                                 }
 
-                                ingesterProcessNegentropy(txn, msg->connId, arr);
+                                bool highWot = false;
+                                auto authIt = rsctx.connIdToAuthStatus.find(msg->connId);
+                                if (authIt != rsctx.connIdToAuthStatus.end() && authIt->second.highWot) highWot = true;
+                                ingesterProcessNegentropy(txn, msg->connId, arr, highWot);
                             } catch (std::exception &e) {
-                                sendNoticeError(msg->connId, std::string("negentropy error: ") + e.what());
+                                rejectNeg(std::string("negentropy error: ") + e.what());
                             }
                         } else {
                             throw herr("unknown cmd");
@@ -491,11 +539,21 @@ void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, co
     if (cfg().relay__auth__serviceUrl.empty()) throw herr("relay needs serviceUrl to be configured before AUTH can work");
 
     std::string packedStr, jsonStr;
-    parseAndVerifyEvent(eventJson, rsctx.secpCtx, true, true, packedStr, jsonStr);
+    parseAndVerifyEvent(eventJson, rsctx.secpCtx, true, false, packedStr, jsonStr);
 
     PackedEventView packed(packedStr);
 
     if (packed.kind() != 22242) throw herr("wrong event kind, expected 22242");
+
+    // NIP-42 allows roughly a 10 minute window; the normal ephemeral limit
+    // (60s) is too short for slow remote signers and small clock skew.
+    {
+        const uint64_t now = hoytech::curr_time_s();
+        const uint64_t ts = packed.created_at();
+        if ((ts > now && ts - now > 600) || (now > ts && now - ts > 600)) {
+            throw herr("auth event created_at outside allowed window");
+        }
+    }
 
     auto it = rsctx.connIdToAuthStatus.find(connId);
     if (it == rsctx.connIdToAuthStatus.end()) throw herr("no auth status available for connection");
@@ -548,7 +606,7 @@ void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, co
     sendOKResponse(connId, to_hex(packed.id()), true, "successfully authenticated");
 }
 
-void RelayServer::ingesterProcessNegentropy(lmdb::txn &txn, uint64_t connId, const tao::json::value &arr) {
+void RelayServer::ingesterProcessNegentropy(lmdb::txn &txn, uint64_t connId, const tao::json::value &arr, bool highWot) {
     const auto &vals = arr.get_array();
 
     if (vals.size() < 2) throw herr("negentropy query missing elements");
@@ -573,7 +631,7 @@ void RelayServer::ingesterProcessNegentropy(lmdb::txn &txn, uint64_t connId, con
 
         std::string negPayload = from_hex(jsonGetString(vals[3], "negentropy payload not a string"));
 
-        tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::NegOpen{std::move(sub), std::move(filterStr), std::move(negPayload)}});
+        tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::NegOpen{std::move(sub), std::move(filterStr), std::move(negPayload), highWot}});
     } else if (cmd == "NEG-MSG") {
         if (vals.size() < 3) throw herr("negentropy message missing elements");
 

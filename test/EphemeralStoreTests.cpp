@@ -1052,6 +1052,27 @@ void testJournalByteBound() {
     CHECK(store.validateInvariants());
 }
 
+void testPartialMonitorDispatch() {
+    EphemeralStore store;
+    try {
+        EphemeralStore::PendingDeliveries pending(store);
+        for (int i = 1; i <= 2; ++i) {
+            auto event = makeEvent(i, 100);
+            auto result = store.insert(event.packed, event.json, 2, unlimited, unlimited, 6, unlimited, 3);
+            CHECK(result.status == EphemeralStore::InsertStatus::Inserted);
+            pending.track(3);
+        }
+        pending.transferred();
+        store.completeInFlight(); // First monitor already finished.
+        pending.transferred();   // Second monitor still owns one delivery.
+        throw std::bad_alloc();  // Third enqueue failed; second event never dispatched.
+    } catch (const std::bad_alloc &) {}
+    CHECK(store.inFlightCount() == 1);
+    store.completeInFlight();
+    CHECK(store.inFlightCount() == 0);
+    CHECK(store.validateInvariants());
+}
+
 void testInFlightCost() {
     EphemeralStore store;
     auto eventA = makeEvent(1, 100);
@@ -1168,10 +1189,13 @@ void benchmarkFilterAwarePin100k() {
     std::string largeKinds = "[20001";
     for (uint64_t kind = 21'000; kind <= 21'015; kind++) largeKinds += "," + std::to_string(kind);
     largeKinds += "]";
-    auto fallbackGroup = makeFilterGroup("{\"kinds\":" + largeKinds + ",\"limit\":3}");
-    CHECK(fallbackGroup.filters[0].kinds->size() == 17);
-    auto fallbackPin = store.pin(&fallbackGroup);
-    expectSeqs(fallbackPin->query(0, fallbackGroup.filters[0], 3), {100'000, 99'000, 98'000});
+    auto largeGroup = makeFilterGroup("{\"kinds\":" + largeKinds + ",\"limit\":3}");
+    CHECK(largeGroup.filters[0].kinds->size() == 17);
+    auto largePin = store.pin(&largeGroup);
+    expectSeqs(largePin->query(0, largeGroup.filters[0], 3), {100'000, 99'000, 98'000});
+    CHECK(largePin->snapshot.empty());
+    CHECK(largePin->capturedEntryCount() == 3);
+    CHECK(largePin->filterSnapshots.at(0).size() == 3);
 
     constexpr int rounds = 32;
     auto timeCapture = [&](const NostrFilterGroup &group) {
@@ -1189,12 +1213,12 @@ void benchmarkFilterAwarePin100k() {
     };
 
     const double indexedMicros = timeCapture(kindGroup);
-    const double fallbackMicros = timeCapture(fallbackGroup);
+    // Both groups use the index. Timing is diagnostic, not a correctness check.
+    const double largeMicros = timeCapture(largeGroup);
     std::cout << "BENCH EphemeralStore kind index: residents=" << store.size()
               << ", indexedMicros=" << (indexedMicros / rounds)
-              << ", largeSetFallbackMicros=" << (fallbackMicros / rounds)
+              << ", largeSetIndexedMicros=" << (largeMicros / rounds)
               << ", rounds=" << rounds << "\n";
-    CHECK(indexedMicros < fallbackMicros);
     CHECK(store.validateInvariants());
 }
 
@@ -1455,6 +1479,7 @@ int main() {
         {"journal byte bound", testJournalByteBound},
         {"in-flight admission bound", testInFlightAdmissionBound},
         {"in-flight cost accounting", testInFlightCost},
+        {"partial monitor dispatch", testPartialMonitorDispatch},
         {"filter-aware pin 100k benchmark", benchmarkFilterAwarePin100k},
         {"concurrent readers, writer, and expiry", testConcurrentReadersWriterAndExpiry},
         {"concurrent pins, insert, evict, and release", testConcurrentPinsInsertEvictAndRelease},

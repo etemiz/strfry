@@ -9,6 +9,7 @@
 #include <cstring>
 #include <mutex>
 #include <string_view>
+#include <vector>
 
 #include <hoytech/time.h>
 #include <hoytech/hex.h>
@@ -70,10 +71,16 @@ struct MsgWebsocket : NonCopyable {
         size_t next = 0;
     };
 
+    struct SendEventList {
+        uint64_t connId;
+        std::vector<std::string> payloads;
+        bool compress = false;
+    };
+
     struct GracefulShutdown {
     };
 
-    using Var = std::variant<Send, SendBinary, SendEventToBatch, GracefulShutdown>;
+    using Var = std::variant<Send, SendBinary, SendEventToBatch, SendEventList, GracefulShutdown>;
     Var msg;
     MsgWebsocket(Var &&msg_) : msg(std::move(msg_)) {}
 };
@@ -125,6 +132,7 @@ struct MsgReqWorker : NonCopyable {
     struct RemoveSub {
         uint64_t connId;
         SubId subId;
+        std::string error{};
     };
 
     struct CloseConn {
@@ -162,6 +170,7 @@ struct MsgReqMonitor : NonCopyable {
     struct RemoveSub {
         uint64_t connId;
         SubId subId;
+        std::string error{};
     };
 
     struct CloseConn {
@@ -189,6 +198,7 @@ struct MsgNegentropy : NonCopyable {
         Subscription sub;
         std::string filterStr;
         std::string negPayload;
+        bool highWot = false;
     };
 
     struct NegMsg {
@@ -200,13 +210,17 @@ struct MsgNegentropy : NonCopyable {
     struct NegClose {
         uint64_t connId;
         SubId subId;
+        std::string error{};
     };
 
     struct CloseConn {
         uint64_t connId;
     };
 
-    using Var = std::variant<NegOpen, NegMsg, NegClose, CloseConn>;
+    struct Expire {
+    };
+
+    using Var = std::variant<NegOpen, NegMsg, NegClose, CloseConn, Expire>;
     Var msg;
     MsgNegentropy(Var &&msg_) : msg(std::move(msg_)) {}
 };
@@ -215,6 +229,7 @@ struct AuthStatus {
     char challenge[22];
     Bytes32 authed;
     bool highWot = false;
+    uint64_t authAttempts = 0;
     std::string pubkHex;
     std::string pubkKey;
     std::shared_ptr<ConnHighWotState> highWotState;
@@ -266,7 +281,7 @@ struct RelayServer {
     void ingesterProcessReq(lmdb::txn &txn, RelayServerCtx &rsctx, uint64_t connId, const tao::json::value &arr, bool countOnly, std::string &outSubIdStr);
     void ingesterProcessClose(lmdb::txn &txn, uint64_t connId, const tao::json::value &arr);
     void ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, const tao::json::value &eventJson);
-    void ingesterProcessNegentropy(lmdb::txn &txn, uint64_t connId, const tao::json::value &origJson);
+    void ingesterProcessNegentropy(lmdb::txn &txn, uint64_t connId, const tao::json::value &origJson, bool highWot);
 
     void runWriter(ThreadPool<MsgWriter>::Thread &thr);
 
@@ -292,8 +307,10 @@ struct RelayServer {
         hubTrigger->send();
     }
 
-    void sendEvent(uint64_t connId, const SubId &subId, std::string_view evJson) {
-        PROM_INC_RELAY_MSG("EVENT");
+    static constexpr size_t kMaxEventListFrames = 64;
+    static constexpr size_t kMaxEventListBytes = 256 * 1024;
+
+    static std::string makeEventReply(const SubId &subId, std::string_view evJson) {
         auto subIdSv = subId.sv();
 
         std::string reply;
@@ -305,7 +322,18 @@ struct RelayServer {
         reply += evJson;
         reply += "]";
 
-        sendToConn(connId, std::move(reply));
+        return reply;
+    }
+
+    void sendEvent(uint64_t connId, const SubId &subId, std::string_view evJson) {
+        PROM_INC_RELAY_MSG("EVENT");
+        sendToConn(connId, makeEventReply(subId, evJson));
+    }
+
+    void sendEventList(uint64_t connId, std::vector<std::string> &&payloads, bool compress) {
+        if (payloads.empty()) return;
+        tpWebsocket.dispatch(0, MsgWebsocket{MsgWebsocket::SendEventList{connId, std::move(payloads), compress}});
+        hubTrigger->send();
     }
 
     void sendEventToBatch(RecipientList &&list, std::string &&evJson) {

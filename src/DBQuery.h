@@ -8,6 +8,7 @@
 #include "events.h"
 
 #include <cstring>
+#include <optional>
 
 
 struct DBScan : NonCopyable {
@@ -229,7 +230,7 @@ struct DBScan : NonCopyable {
         refillScanDepth = 10 * initialScanDepth;
     }
 
-    bool scan(lmdb::txn &txn, const std::function<bool(uint64_t)> &handleEvent, const std::function<bool(uint64_t)> &doPause) {
+    bool scan(lmdb::txn &txn, const std::function<bool(uint64_t, std::string_view)> &handleEvent, const std::function<bool(uint64_t)> &doPause) {
         auto cmp = [](auto &a, auto &b){
             return a.created() == b.created() ? a.levId() > b.levId() : a.created() > b.created();
         };
@@ -255,17 +256,21 @@ struct DBScan : NonCopyable {
             eventQueue.pop_front();
             bool doSend = false;
             uint64_t levId = ev.levId();
+            std::string_view packedBuf;
 
             if (indexOnly) {
                 if (f.doesMatchTimes(ev.created())) doSend = true;
             } else {
                 approxWork += 10;
                 auto view = env.lookup_Event(txn, levId);
-                if (view && f.doesMatch(PackedEventView(view->buf))) doSend = true;
+                if (view) {
+                    packedBuf = view->buf;
+                    if (f.doesMatch(PackedEventView(packedBuf))) doSend = true;
+                }
             }
 
             if (doSend) {
-                if (handleEvent(levId)) return true;
+                if (handleEvent(levId, packedBuf)) return true;
             }
 
             cursors[ev.scanIndex()].outstanding--;
@@ -372,21 +377,26 @@ struct DBQuery : NonCopyable {
             bool prunedStale;
 
             do {
-                complete = scanner->scan(txn, [&](uint64_t levId){
+                complete = scanner->scan(txn, [&](uint64_t levId, std::string_view packedBuf){
                     if (f.limit == 0) return true;
 
                     // If this event came in after our query began, don't send it. It will be sent after the EOSE.
                     if (levId > sub.latestEventId) return false;
 
                     if constexpr (ephemeral) {
-                        auto view = env.lookup_Event(txn, levId);
-                        if (!view) return false;
+                        std::optional<PackedEventView> packed;
+                        if (!packedBuf.empty()) {
+                            packed.emplace(packedBuf);
+                        } else {
+                            auto view = env.lookup_Event(txn, levId);
+                            if (!view) return false;
+                            packed.emplace(view->buf);
+                        }
 
-                        PackedEventView packed(view->buf);
-                        const EventIdKey id = eventIdKey(packed);
+                        const EventIdKey id = eventIdKey(*packed);
                         if (!persistentCandidateIds.insert(id).second) return false;
 
-                        persistentCandidates.push_back({levId, packed.created_at(), id});
+                        persistentCandidates.push_back({levId, packed->created_at(), id});
                         return persistentCandidates.size() >= f.limit;
                     } else {
                         if (sentEventsFull.find(levId) == sentEventsFull.end()) {

@@ -103,6 +103,16 @@ public:
         std::atomic<uint64_t> sumNs{0};
     };
 
+    struct HistTimer {
+        Histogram &hist;
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        explicit HistTimer(Histogram &h) : hist(h) {}
+        HistTimer(const HistTimer &) = delete;
+        ~HistTimer() {
+            hist.observe(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count());
+        }
+    };
+
     // Singleton instance
     static PrometheusMetrics& getInstance() {
         static PrometheusMetrics instance;

@@ -5,18 +5,23 @@
 
 
 void RelayServer::runReqMonitor(ThreadPool<MsgReqMonitor>::Thread &thr) {
-    auto dbChangeWatcher = hoytech::file_change_monitor(dbDir + "/data.mdb");
+    std::unique_ptr<hoytech::file_change_monitor> dbChangeWatcher;
 
-    dbChangeWatcher.setDebounce(100);
+    if (thr.id == 0) {
+        dbChangeWatcher = std::make_unique<hoytech::file_change_monitor>(dbDir + "/data.mdb");
 
-    dbChangeWatcher.run([&](){
-        tpReqMonitor.dispatchToAll([]{ return MsgReqMonitor{MsgReqMonitor::DBChange{}}; });
-    });
+        dbChangeWatcher->setDebounce(100);
+
+        dbChangeWatcher->run([this](){
+            tpReqMonitor.dispatchToAll([]{ return MsgReqMonitor{MsgReqMonitor::DBChange{}}; });
+        });
+    }
 
 
     Decompressor decomp;
     ActiveMonitors monitors;
     uint64_t currEventId = MAX_U64;
+    const bool batchCompress = cfg().relay__compression__enabled; // fanoutEvents only controls live fanout
 
     while (1) {
         auto newMsgs = thr.inbox.pop_all();
@@ -30,9 +35,31 @@ void RelayServer::runReqMonitor(ThreadPool<MsgReqMonitor>::Thread &thr) {
             if (auto msg = std::get_if<MsgReqMonitor::NewSub>(&newMsg.msg)) {
                 auto connId = msg->sub.connId;
 
+                std::vector<std::string> pendingEventFrames;
+                size_t pendingEventBytes = 0;
+
+                auto flushEventFrames = [&](){
+                    if (pendingEventFrames.empty()) return;
+                    sendEventList(connId, std::move(pendingEventFrames), batchCompress);
+                    pendingEventFrames.clear();
+                    pendingEventBytes = 0;
+                };
+
+                auto appendEventFrame = [&](std::string_view evJson){
+                    const size_t frameBytes = 13 + msg->sub.subId.sv().size() + evJson.size();
+                    if (!pendingEventFrames.empty() &&
+                        (pendingEventFrames.size() >= kMaxEventListFrames ||
+                         pendingEventBytes + frameBytes > kMaxEventListBytes)) {
+                        flushEventFrames();
+                    }
+
+                    pendingEventFrames.push_back(makeEventReply(msg->sub.subId, evJson));
+                    pendingEventBytes += frameBytes;
+                };
+
                 env.foreach_Event(txn, [&](auto &ev){
                     if (msg->sub.filterGroup.doesMatch(PackedEventView(ev.buf))) {
-                        sendEvent(connId, msg->sub.subId, getEventJson(txn, decomp, ev.primaryKeyId));
+                        appendEventFrame(getEventJson(txn, decomp, ev.primaryKeyId));
                     }
 
                     return true;
@@ -44,17 +71,21 @@ void RelayServer::runReqMonitor(ThreadPool<MsgReqMonitor>::Thread &thr) {
                 for (const auto &entry : ephemeralStore.replay(msg->sub.ephemeralPin, latestEphemeralSeq)) {
                     if (hasEventDeletionTombstone(txn, entry->packed())) continue;
                     if (msg->sub.filterGroup.doesMatch(entry->packed())) {
-                        sendEvent(connId, msg->sub.subId, entry->jsonStr);
+                        appendEventFrame(entry->jsonStr);
                     }
                 }
+                flushEventFrames();
                 msg->sub.latestEphemeralSeq = latestEphemeralSeq;
                 msg->sub.ephemeralPin.reset();
 
+                auto subId = msg->sub.subId;
                 if (!monitors.addSub(txn, std::move(msg->sub), latestEventId, latestEphemeralSeq)) {
-                    sendNoticeError(connId, std::string("too many concurrent REQs"));
+                    sendClosedError(connId, subId.str(), "too many concurrent REQs");
                 }
             } else if (auto msg = std::get_if<MsgReqMonitor::RemoveSub>(&newMsg.msg)) {
                 monitors.removeSub(msg->connId, msg->subId);
+                // Queue CLOSED only after the old live subscription has stopped sending.
+                if (!msg->error.empty()) sendClosedError(msg->connId, msg->subId.str(), std::move(msg->error));
             } else if (auto msg = std::get_if<MsgReqMonitor::CloseConn>(&newMsg.msg)) {
                 monitors.closeConn(msg->connId);
             } else if (auto msg = std::get_if<MsgReqMonitor::RamEvent>(&newMsg.msg)) {

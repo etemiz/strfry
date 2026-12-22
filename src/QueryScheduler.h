@@ -6,6 +6,7 @@
 struct QueryScheduler : NonCopyable {
     std::function<void(lmdb::txn &txn, const Subscription &sub, uint64_t levId, std::string_view eventPayload)> onEvent;
     std::function<void(lmdb::txn &txn, const Subscription &sub, const std::vector<uint64_t> &levIds)> onEventBatch;
+    std::function<void(lmdb::txn &txn, const Subscription &sub)> onEventSliceDone;
     std::function<void(lmdb::txn &txn, const Subscription &sub, const EphemeralStore::EntryPtr &entry)> onEphemeralEvent;
     std::function<void(lmdb::txn &txn, Subscription &sub, uint64_t total)> onComplete;
 
@@ -136,6 +137,7 @@ struct QueryScheduler : NonCopyable {
             onEventBatch(txn, q->sub, levIdBatch);
             levIdBatch.clear();
         }
+        if (onEventSliceDone) onEventSliceDone(txn, q->sub);
 
         if (complete) {
             auto connId = q->sub.connId;

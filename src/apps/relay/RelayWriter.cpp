@@ -10,15 +10,7 @@ namespace {
 constexpr std::size_t kWriteFlushMaxEvents = 500;
 constexpr auto kWriteFlushInterval = std::chrono::milliseconds(200);
 
-// RAII timer so a thrown write/plugin error still records the duration.
-struct HistTimer {
-    PrometheusMetrics::Histogram &hist;
-    std::chrono::steady_clock::time_point t0;
-    explicit HistTimer(PrometheusMetrics::Histogram &h): hist(h), t0(std::chrono::steady_clock::now()) {}
-    ~HistTimer() {
-        hist.observe(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-    }
-};
+using HistTimer = PrometheusMetrics::HistTimer;
 }
 
 
@@ -103,7 +95,9 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                 std::string pubkey;
             };
             std::vector<RamDeletion> ramDeletions;
-            std::vector<EphemeralStore::EntryPtr> ramPublications;
+            std::vector<std::pair<EventToWrite *, EphemeralStore::EntryPtr>> ramPublications;
+            EphemeralStore::PendingDeliveries pending(ephemeralStore);
+            const auto monitorCount = tpReqMonitor.numThreads;
 
             for (const auto &newEvent : newEvents) {
                 PackedEventView packed(newEvent.packedStr);
@@ -122,6 +116,7 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                 return a->acceptedOrder < b->acceptedOrder;
             });
 
+            ramPublications.reserve(ramInsertionOrder.size());
             for (auto *newEventPtr : ramInsertionOrder) {
                 auto &newEvent = *newEventPtr;
                 PackedEventView packed(newEvent.packedStr);
@@ -149,14 +144,13 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                     cfg().events__ephemeralMaxJournalEntries,
                     cfg().events__ephemeralMaxInFlight,
                     cfg().events__ephemeralMaxJournalBytes,
-                    std::max<uint64_t>(1, cfg().relay__numThreads__reqMonitor)
+                    monitorCount
                 );
                 ramEvictionsSinceLog += result.evictedCount;
 
                 if (result.status == EphemeralStore::InsertStatus::Inserted) {
-                    newEvent.status = EventWriteStatus::Written;
-                    newEvent.ephemeralSeq = result.entry->seq;
-                    ramPublications.emplace_back(std::move(result.entry));
+                    pending.track(monitorCount);
+                    ramPublications.emplace_back(newEventPtr, std::move(result.entry));
                 } else if (result.status == EphemeralStore::InsertStatus::Duplicate) {
                     newEvent.status = EventWriteStatus::Duplicate;
                 } else if (result.status == EphemeralStore::InsertStatus::JournalFull) {
@@ -176,16 +170,19 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                 }
             }
 
-            for (const auto &entry : ramPublications) {
-                tpReqMonitor.dispatchToAll([entry]{
-                    return MsgReqMonitor{MsgReqMonitor::RamEvent{entry}};
-                });
+            for (const auto &[event, entry] : ramPublications) {
+                for (uint64_t i = 0; i < monitorCount; ++i) {
+                    tpReqMonitor.dispatch(i, MsgReqMonitor{MsgReqMonitor::RamEvent{entry}});
+                    pending.transferred();
+                }
+                event->ephemeralSeq = entry->seq;
+                event->status = EventWriteStatus::Written;
             }
 
             // Do not acknowledge deletions until every ReqMonitor has passed
             // all RAM events/replays queued before the deletion committed.
             if (!ramDeletions.empty()) {
-                auto barrier = std::make_shared<RamMonitorBarrier>(cfg().relay__numThreads__reqMonitor);
+                auto barrier = std::make_shared<RamMonitorBarrier>(monitorCount);
                 tpReqMonitor.dispatchToAll([barrier]{
                     return MsgReqMonitor{MsgReqMonitor::RamDeletionBarrier{barrier}};
                 });

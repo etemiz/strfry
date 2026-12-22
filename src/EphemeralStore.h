@@ -304,11 +304,27 @@ class EphemeralStore {
         return evictedCount;
     }
 
-    void completeInFlight() {
+    void completeInFlight(uint64_t count = 1) {
         std::unique_lock lock(mutex);
-        if (inFlight > 0) inFlight--;
+        inFlight -= std::min(count, inFlight);
         updateMetrics();
     }
+
+    // insert() charges every monitor up front. Until each enqueue succeeds,
+    // the writer owns those charges, including on partial batch failure.
+    class PendingDeliveries {
+        EphemeralStore &store;
+        uint64_t remaining = 0;
+    public:
+        explicit PendingDeliveries(EphemeralStore &store) : store(store) {}
+        PendingDeliveries(const PendingDeliveries &) = delete;
+        PendingDeliveries &operator=(const PendingDeliveries &) = delete;
+        void track(uint64_t count) noexcept { remaining += count; }
+        void transferred() noexcept { --remaining; }
+        ~PendingDeliveries() {
+            if (remaining) store.completeInFlight(remaining);
+        }
+    };
 
     uint64_t highWaterMark() const {
         std::shared_lock lock(mutex);

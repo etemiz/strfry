@@ -8,22 +8,37 @@
 
 
 struct NegentropyViews {
+    static constexpr uint64_t kMaxItemsPerConn = 200'000;
+    static constexpr uint64_t kMaxItemsPerConnHighWot = 500'000;
+    static constexpr size_t kMaxMemoryViewsPerConn = 8;
+    static constexpr uint64_t kIdleTimeoutUs = 60'000'000;
+
     struct MemoryView {
         std::string initialMsg;
         negentropy::storage::Vector storageVector;
         std::vector<uint64_t> levIds;
         uint64_t startTime = hoytech::curr_time_us();
+        uint64_t lastActivity = hoytech::curr_time_us();
     };
 
     struct StatelessView {
         Subscription sub;
         uint64_t treeId;
+        uint64_t lastActivity = hoytech::curr_time_us();
     };
 
     using UserView = std::variant<MemoryView, StatelessView>;
-
     using ConnViews = flat_hash_map<SubId, UserView>;
+
+    struct ConnState {
+        uint64_t memoryItems = 0;
+        size_t memoryViews = 0;
+        bool highWot = false;
+        uint64_t lastActivity = 0;
+    };
+
     flat_hash_map<uint64_t, ConnViews> conns; // connId -> subId -> UserView
+    flat_hash_map<uint64_t, ConnState> connStates;
     uint64_t totalMemoryItems = 0;
 
     static uint64_t memoryItems(const UserView &userView) {
@@ -33,7 +48,16 @@ struct NegentropyViews {
         return 0;
     }
 
-    bool addMemoryView(uint64_t connId, const SubId &subId, const std::string &initialMsg) {
+    static uint64_t lastActivityOf(const UserView &userView) {
+        if (auto *view = std::get_if<MemoryView>(&userView)) return view->lastActivity;
+        return std::get<StatelessView>(userView).lastActivity;
+    }
+
+    void touch(uint64_t connId) {
+        connStates[connId].lastActivity = hoytech::curr_time_us();
+    }
+
+    bool addMemoryView(uint64_t connId, const SubId &subId, const std::string &initialMsg, bool highWot) {
         {
             auto *existing = findView(connId, subId);
             if (existing) removeView(connId, subId);
@@ -43,15 +67,22 @@ struct NegentropyViews {
         auto &connViews = res.first->second;
 
         if (connViews.size() >= cfg().relay__maxSubsPerConnection) {
+            if (res.second) conns.erase(res.first);
             return false;
         }
 
+        auto &state = connStates[connId];
+        if (state.memoryViews >= kMaxMemoryViewsPerConn) return false;
+
         connViews.try_emplace(subId, UserView{ MemoryView{ initialMsg, } });
+        state.memoryViews++;
+        state.highWot = highWot;
+        state.lastActivity = hoytech::curr_time_us();
 
         return true;
     }
 
-    bool addStatelessView(uint64_t connId, const SubId &subId, Subscription &&sub, uint64_t treeId) {
+    bool addStatelessView(uint64_t connId, const SubId &subId, Subscription &&sub, uint64_t treeId, bool highWot) {
         {
             auto *existing = findView(connId, subId);
             if (existing) removeView(connId, subId);
@@ -61,10 +92,14 @@ struct NegentropyViews {
         auto &connViews = res.first->second;
 
         if (connViews.size() >= cfg().relay__maxSubsPerConnection) {
+            if (res.second) conns.erase(res.first);
             return false;
         }
 
         connViews.try_emplace(subId, UserView{ StatelessView{ std::move(sub), treeId, } });
+        auto &state = connStates[connId];
+        state.highWot = highWot;
+        state.lastActivity = hoytech::curr_time_us();
 
         return true;
     }
@@ -82,9 +117,23 @@ struct NegentropyViews {
     void removeView(uint64_t connId, const SubId &subId) {
         auto *view = findView(connId, subId);
         if (!view) return;
-        totalMemoryItems -= memoryItems(*view);
+
+        const bool isMemory = std::get_if<MemoryView>(view) != nullptr;
+        const uint64_t items = memoryItems(*view);
+        totalMemoryItems -= items;
+
+        auto csIt = connStates.find(connId);
+        if (csIt != connStates.end() && isMemory) {
+            if (csIt->second.memoryItems >= items) csIt->second.memoryItems -= items;
+            else csIt->second.memoryItems = 0;
+            if (csIt->second.memoryViews > 0) csIt->second.memoryViews--;
+        }
+
         conns[connId].erase(subId);
-        if (conns[connId].empty()) conns.erase(connId);
+        if (conns[connId].empty()) {
+            conns.erase(connId);
+            connStates.erase(connId);
+        }
     }
 
     void closeConn(uint64_t connId) {
@@ -95,7 +144,28 @@ struct NegentropyViews {
             totalMemoryItems -= memoryItems(view);
         }
 
-        conns.erase(connId);
+        conns.erase(f1);
+        connStates.erase(connId);
+    }
+
+    size_t expireIdle(QueryScheduler &queries, uint64_t timeoutUs) {
+        const uint64_t now = hoytech::curr_time_us();
+        std::vector<std::pair<uint64_t, SubId>> expired;
+
+        for (const auto &[connId, connViews] : conns) {
+            for (const auto &[subId, view] : connViews) {
+                const uint64_t last = lastActivityOf(view);
+                if (now > last && now - last > timeoutUs) expired.emplace_back(connId, subId);
+            }
+        }
+
+        for (const auto &[connId, subId] : expired) {
+            LI << "[" << connId << "] negentropy idle session expired session=" << subId.sv();
+            queries.removeSub(connId, subId);
+            removeView(connId, subId);
+        }
+
+        return expired.size();
     }
 };
 
@@ -103,6 +173,14 @@ struct NegentropyViews {
 void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
     QueryScheduler queries;
     NegentropyViews views;
+
+    auto closeSession = [&](uint64_t connId, const SubId &subId, const std::string &error) {
+        queries.removeSub(connId, subId);
+        views.removeView(connId, subId);
+        if (error.empty()) return;
+        PROM_INC_RELAY_MSG("NEG-ERR");
+        sendToConn(connId, tao::json::to_string(tao::json::value::array({"NEG-ERR", subId.str(), error})));
+    };
 
 
     auto handleReconcile = [&](uint64_t connId, const SubId &subId, negentropy::StorageBase &storage, const std::string &msg) -> bool {
@@ -163,7 +241,29 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
         for (auto levId : levIds) {
             view->levIds.push_back(levId);
         }
+        view->lastActivity = hoytech::curr_time_us();
         views.totalMemoryItems += levIds.size();
+
+        auto &connState = views.connStates[sub.connId];
+        connState.memoryItems += levIds.size();
+        connState.lastActivity = view->lastActivity;
+
+        const uint64_t maxConnBuffered = connState.highWot
+            ? NegentropyViews::kMaxItemsPerConnHighWot : NegentropyViews::kMaxItemsPerConn;
+        if (maxConnBuffered > 0 && connState.memoryItems > maxConnBuffered) {
+            LI << "[" << sub.connId << "] negentropy QUERY connection buffer limit exceeded " << maxConnBuffered;
+
+            PROM_INC_RELAY_MSG("NEG-ERR");
+            sendToConn(sub.connId, tao::json::to_string(tao::json::value::array({
+                "NEG-ERR",
+                sub.subId.str(),
+                "blocked: connection sync buffer full, retry later"
+            })));
+
+            views.removeView(sub.connId, sub.subId);
+            queries.removeSub(sub.connId, sub.subId);
+            return;
+        }
 
         const uint64_t maxBuffered = (uint64_t)cfg().relay__negentropy__maxBufferedEvents;
         if (maxBuffered > 0 && views.totalMemoryItems > maxBuffered) {
@@ -225,10 +325,21 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
 
         view->storageVector.seal();
 
-        views.totalMemoryItems -= pendingItems - view->storageVector.items.size();
+        const uint64_t newItems = view->storageVector.items.size();
+        const uint64_t removedItems = pendingItems >= newItems ? pendingItems - newItems : 0;
+        views.totalMemoryItems -= removedItems;
+
+        auto csIt = views.connStates.find(sub.connId);
+        if (csIt != views.connStates.end()) {
+            if (csIt->second.memoryItems >= removedItems) csIt->second.memoryItems -= removedItems;
+            else csIt->second.memoryItems = 0;
+            csIt->second.lastActivity = hoytech::curr_time_us();
+        }
+        view->lastActivity = hoytech::curr_time_us();
 
         if (handleReconcile(sub.connId, sub.subId, view->storageVector, view->initialMsg)) {
-            view->initialMsg = "";
+            std::string().swap(view->initialMsg);
+            views.touch(sub.connId);
         }
     };
 
@@ -258,9 +369,12 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
                 LI << "[" << connId << "] negentropy NEW session=" << subId.sv() << " bytesIn=" << msg->negPayload.size() << " tree=" << (treeId ? std::to_string(*treeId) : "NONE");
 
                 if (treeId) {
-                    if (!views.addStatelessView(connId, subId, std::move(msg->sub), *treeId)) {
+                    if (!views.addStatelessView(connId, subId, std::move(msg->sub), *treeId, msg->highWot)) {
                         queries.removeSub(connId, subId);
-                        sendNoticeError(connId, std::string("too many concurrent NEG requests"));
+                        PROM_INC_RELAY_MSG("NEG-ERR");
+                        sendToConn(connId, tao::json::to_string(tao::json::value::array({
+                            "NEG-ERR", subId.str(), "blocked: too many concurrent NEG requests"
+                        })));
                     } else {
                         auto *userView = views.findView(connId, subId);
                         auto *view = userView ? std::get_if<NegentropyViews::StatelessView>(userView) : nullptr;
@@ -270,10 +384,17 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
                     }
                 } else {
                     if (!queries.addSub(txn, std::move(msg->sub))) {
-                        sendNoticeError(connId, queries.addSubError.size() ? queries.addSubError : std::string("too many concurrent REQs"));
-                    } else if (!views.addMemoryView(connId, subId, msg->negPayload)) {
+                        PROM_INC_RELAY_MSG("NEG-ERR");
+                        sendToConn(connId, tao::json::to_string(tao::json::value::array({
+                            "NEG-ERR", subId.str(),
+                            queries.addSubError.size() ? queries.addSubError : std::string("too many concurrent REQs")
+                        })));
+                    } else if (!views.addMemoryView(connId, subId, msg->negPayload, msg->highWot)) {
                         queries.removeSub(connId, subId);
-                        sendNoticeError(connId, std::string("too many concurrent NEG requests"));
+                        PROM_INC_RELAY_MSG("NEG-ERR");
+                        sendToConn(connId, tao::json::to_string(tao::json::value::array({
+                            "NEG-ERR", subId.str(), "blocked: too many concurrent NEG requests"
+                        })));
                     } else {
                         queries.process(txn);
                     }
@@ -292,24 +413,27 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
                 }
 
                 LI << "[" << msg->connId << "] negentropy RECV session=" << msg->subId.sv() << " bytesIn=" << msg->negPayload.size();
-
+                views.touch(msg->connId);
                 if (auto *view = std::get_if<NegentropyViews::MemoryView>(userView)) {
+                    view->lastActivity = hoytech::curr_time_us();
                     if (!view->storageVector.sealed) {
-                        sendNoticeError(msg->connId, "negentropy error: got NEG-MSG before NEG-OPEN complete");
+                        closeSession(msg->connId, msg->subId, "negentropy error: got NEG-MSG before NEG-OPEN complete");
                         continue;
                     }
                     handleReconcile(msg->connId, msg->subId, view->storageVector, msg->negPayload);
                 } else if (auto *view = std::get_if<NegentropyViews::StatelessView>(userView)) {
+                    view->lastActivity = hoytech::curr_time_us();
                     reconcileStateless(msg->connId, msg->subId, view->sub.filterGroup, view->treeId, msg->negPayload, txn);
                 }
             } else if (auto msg = std::get_if<MsgNegentropy::NegClose>(&newMsg.msg)) {
                 LI << "[" << msg->connId << "] negentropy CLOSE session=" << msg->subId.sv();
 
-                queries.removeSub(msg->connId, msg->subId);
-                views.removeView(msg->connId, msg->subId);
+                closeSession(msg->connId, msg->subId, msg->error);
             } else if (auto msg = std::get_if<MsgNegentropy::CloseConn>(&newMsg.msg)) {
                 queries.closeConn(msg->connId);
                 views.closeConn(msg->connId);
+            } else if (std::get_if<MsgNegentropy::Expire>(&newMsg.msg)) {
+                views.expireIdle(queries, NegentropyViews::kIdleTimeoutUs);
             }
         }
 

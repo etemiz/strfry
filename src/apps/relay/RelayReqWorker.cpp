@@ -5,15 +5,46 @@
 void RelayServer::runReqWorker(ThreadPool<MsgReqWorker>::Thread &thr) {
     Decompressor decomp;
     QueryScheduler queries(&ephemeralStore);
+    const bool batchCompress = cfg().relay__compression__enabled; // fanoutEvents only controls live fanout
+
+    std::vector<std::string> pendingEventFrames;
+    size_t pendingEventBytes = 0;
+    uint64_t pendingEventConnId = 0;
+
+    auto flushEventFrames = [&](){
+        if (pendingEventFrames.empty()) return;
+        sendEventList(pendingEventConnId, std::move(pendingEventFrames), batchCompress);
+        pendingEventFrames.clear();
+        pendingEventBytes = 0;
+    };
+
+    auto appendEventFrame = [&](uint64_t connId, const SubId &subId, std::string_view evJson){
+        if (!pendingEventFrames.empty() && pendingEventConnId != connId) flushEventFrames();
+        pendingEventConnId = connId;
+
+        const size_t frameBytes = 13 + subId.sv().size() + evJson.size();
+        if (!pendingEventFrames.empty() &&
+            (pendingEventFrames.size() >= kMaxEventListFrames ||
+             pendingEventBytes + frameBytes > kMaxEventListBytes)) {
+            flushEventFrames();
+        }
+
+        pendingEventFrames.push_back(makeEventReply(subId, evJson));
+        pendingEventBytes += frameBytes;
+    };
 
     queries.onEvent = [&](lmdb::txn &txn, const auto &sub, uint64_t levId, std::string_view eventPayload){
         if (sub.countOnly) return;
-        sendEvent(sub.connId, sub.subId, decodeEventPayload(txn, decomp, eventPayload, nullptr, nullptr));
+        appendEventFrame(sub.connId, sub.subId, decodeEventPayload(txn, decomp, eventPayload, nullptr, nullptr));
     };
 
     queries.onEphemeralEvent = [&](lmdb::txn &, const auto &sub, const EphemeralStore::EntryPtr &entry){
         if (sub.countOnly) return;
-        sendEvent(sub.connId, sub.subId, entry->jsonStr);
+        appendEventFrame(sub.connId, sub.subId, entry->jsonStr);
+    };
+
+    queries.onEventSliceDone = [&](lmdb::txn &, const Subscription &){
+        flushEventFrames();
     };
 
     queries.onComplete = [&](lmdb::txn &, Subscription &sub, uint64_t total){
@@ -39,6 +70,11 @@ void RelayServer::runReqWorker(ThreadPool<MsgReqWorker>::Thread &thr) {
         }
     };
 
+    auto removeSub = [&](uint64_t connId, const SubId &subId, std::string error) {
+        queries.removeSub(connId, subId);
+        tpReqMonitor.dispatch(connId, MsgReqMonitor{MsgReqMonitor::RemoveSub{connId, subId, std::move(error)}});
+    };
+
     while(1) {
         auto newMsgs = queries.running.empty() ? thr.inbox.pop_all() : thr.inbox.pop_all_no_wait();
 
@@ -48,19 +84,14 @@ void RelayServer::runReqWorker(ThreadPool<MsgReqWorker>::Thread &thr) {
             if (auto msg = std::get_if<MsgReqWorker::NewSub>(&newMsg.msg)) {
                 auto connId = msg->sub.connId;
 
-                auto subId = msg->sub.subId.str();
+                auto subId = msg->sub.subId;
                 if (!queries.addSub(txn, std::move(msg->sub))) {
-                    if (queries.addSubError == "too many concurrent REQs") {
-                        sendNoticeError(connId, std::move(queries.addSubError));
-                    } else {
-                        sendClosedError(connId, subId, std::move(queries.addSubError));
-                    }
+                    removeSub(connId, subId, std::move(queries.addSubError));
                 }
 
                 queries.process(txn);
             } else if (auto msg = std::get_if<MsgReqWorker::RemoveSub>(&newMsg.msg)) {
-                queries.removeSub(msg->connId, msg->subId);
-                tpReqMonitor.dispatch(msg->connId, MsgReqMonitor{MsgReqMonitor::RemoveSub{msg->connId, msg->subId}});
+                removeSub(msg->connId, msg->subId, std::move(msg->error));
             } else if (auto msg = std::get_if<MsgReqWorker::CloseConn>(&newMsg.msg)) {
                 queries.closeConn(msg->connId);
                 tpReqMonitor.dispatch(msg->connId, MsgReqMonitor{MsgReqMonitor::CloseConn{msg->connId}});
