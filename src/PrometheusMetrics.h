@@ -143,6 +143,12 @@ public:
     std::atomic<uint64_t> authSuccess{0};
     std::atomic<uint64_t> authFail{0};
 
+    // Negentropy throttling and scan cost
+    std::atomic<uint64_t> negRateLimited{0};
+    std::atomic<uint64_t> negQueries{0};
+    std::atomic<uint64_t> negEventsTotal{0};
+    Histogram negQuerySeconds;
+
     // Relay writer/ingester timing
     Histogram writerPluginSeconds;   // writePolicy plugin RTT, per offered EVENT
     Histogram writerWriteSeconds;    // writeEvents() + LMDB commit per flush
@@ -217,6 +223,18 @@ public:
         out << "# HELP nostr_auth_fail_total Failed NIP-42 AUTH commands\n";
         out << "# TYPE nostr_auth_fail_total counter\n";
         out << "nostr_auth_fail_total " << authFail.load() << "\n";
+
+        out << "# HELP nostr_negentropy_rate_limited_total NEG-OPEN/NEG-MSG rejected by NEG rate limits\n";
+        out << "# TYPE nostr_negentropy_rate_limited_total counter\n";
+        out << "nostr_negentropy_rate_limited_total " << negRateLimited.load() << "\n";
+        out << "# HELP nostr_negentropy_queries_total Completed stateful NEG-OPEN query scans\n";
+        out << "# TYPE nostr_negentropy_queries_total counter\n";
+        out << "nostr_negentropy_queries_total " << negQueries.load() << "\n";
+        out << "# HELP nostr_negentropy_events_total Events matched by stateful NEG-OPEN query scans\n";
+        out << "# TYPE nostr_negentropy_events_total counter\n";
+        out << "nostr_negentropy_events_total " << negEventsTotal.load() << "\n";
+        negQuerySeconds.render(out, "nostr_negentropy_query_seconds",
+            "Elapsed time from stateful NEG-OPEN acceptance to scan completion including query queue wait (seconds)");
         
 
         // Writer/ingester timing

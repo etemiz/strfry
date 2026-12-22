@@ -199,6 +199,7 @@ struct MsgNegentropy : NonCopyable {
         std::string filterStr;
         std::string negPayload;
         bool highWot = false;
+        uint64_t maxSyncEvents = 0;
     };
 
     struct NegMsg {

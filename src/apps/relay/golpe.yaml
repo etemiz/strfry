@@ -94,6 +94,15 @@ config:
   - name: relay__maxReqPerDecaSecGlobal
     desc: "Global max REQ/COUNT messages per 10 second window, load shedding for reconnect storms (0 = disabled)"
     default: 0
+  - name: relay__maxNegPerIPPerDecaSec
+    desc: "Max NEG-OPEN/NEG-MSG messages per source IP per 10 second window before rate-limited (0 = disabled)"
+    default: 0
+  - name: relay__maxNegPerHighWotPerDecaSec
+    desc: "Max NEG-OPEN/NEG-MSG messages per high-WoT AUTHed pubkey per 10 second window (0 = use maxNegPerIPPerDecaSec value)"
+    default: 0
+  - name: relay__maxNegPerDecaSecGlobal
+    desc: "Global max NEG-OPEN/NEG-MSG messages per 10 second window (0 = disabled)"
+    default: 0
   - name: relay__maxEventPerIPPerDecaSec
     desc: "Max EVENT messages per source IP per 10 second window before rate-limited (0 = disabled). Sheds a distributed write flood before the single writer thread."
     default: 0
@@ -163,6 +172,9 @@ config:
   - name: relay__negentropy__maxSyncEvents
     desc: "Maximum records that sync will process before returning an error"
     default: 1000000
+  - name: relay__negentropy__maxSyncEventsLowWot
+    desc: "Maximum records that sync will process for non-high-WoT clients (0 = use maxSyncEvents)"
+    default: 0
   - name: relay__negentropy__maxBufferedEvents
     desc: "Maximum total events buffered across stateful negentropy queries per worker thread (0 = unlimited)"
     default: 1000000

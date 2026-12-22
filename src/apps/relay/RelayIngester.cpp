@@ -2,6 +2,7 @@
 #include "jsonParseUtils.h"
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <optional>
 #include <string_view>
@@ -39,6 +40,21 @@ static bool hasExcessiveJsonDepth(std::string_view s, int maxDepth = 32) {
 namespace reqflood {
     struct Window {
         uint64_t windowStart = 0; // 10-second window index
+        uint64_t count = 0;
+    };
+
+    static std::mutex mtx;
+    static std::unordered_map<std::string, Window> perIP;
+    static Window global;
+}
+
+// NEG flood protection. NEG-OPEN can scan the DB and build an in-memory sync
+// vector, so it gets its own lower bucket instead of sharing REQ/COUNT.
+// NEG-CLOSE is not counted. Config-gated: relay__maxNegPerIPPerDecaSec /
+// relay__maxNegPerDecaSecGlobal (0 = disabled).
+namespace negflood {
+    struct Window {
+        uint64_t windowStart = 0;
         uint64_t count = 0;
     };
 
@@ -161,6 +177,53 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
             check.allowed = false;
             check.global = true;
             check.count = reqflood::global.count;
+        }
+
+        return check;
+    };
+
+    auto checkNegRate = [&](uint64_t connId, const std::string &ipAddr) -> ReqRateCheck {
+        ReqRateCheck check;
+
+        std::string negKey = ipAddr;
+        uint64_t negLimit = (uint64_t)cfg().relay__maxNegPerIPPerDecaSec;
+        auto authIt = rsctx.connIdToAuthStatus.find(connId);
+        if (authIt != rsctx.connIdToAuthStatus.end() &&
+            authIt->second.highWot &&
+            cfg().relay__maxNegPerHighWotPerDecaSec > 0) {
+            negKey = authIt->second.pubkKey;
+            check.highWot = true;
+            check.pkHex = authIt->second.pubkHex;
+            negLimit = (uint64_t)cfg().relay__maxNegPerHighWotPerDecaSec;
+        }
+
+        const uint64_t win = hoytech::curr_time_us() / 10'000'000;
+        std::lock_guard<std::mutex> lock(negflood::mtx);
+
+        if (negflood::global.windowStart != win) {
+            for (auto it = negflood::perIP.begin(); it != negflood::perIP.end(); ) {
+                if (win - it->second.windowStart > 6) it = negflood::perIP.erase(it);
+                else ++it;
+            }
+            negflood::global.windowStart = win;
+            negflood::global.count = 0;
+        }
+
+        auto &w = negflood::perIP[negKey];
+        if (w.windowStart != win) { w.windowStart = win; w.count = 0; }
+        w.count++;
+
+        if (negLimit > 0 && w.count > negLimit) {
+            check.allowed = false;
+            check.count = w.count;
+            return check;
+        }
+
+        negflood::global.count++;
+        if (cfg().relay__maxNegPerDecaSecGlobal > 0 && negflood::global.count > cfg().relay__maxNegPerDecaSecGlobal) {
+            check.allowed = false;
+            check.global = true;
+            check.count = negflood::global.count;
         }
 
         return check;
@@ -346,8 +409,9 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             try {
                                 if (!cfg().relay__negentropy__enabled) throw herr("negentropy disabled");
                                 if (cmd != "NEG-CLOSE") {
-                                    auto rate = checkReqRate(msg->connId, msg->ipAddr);
+                                    auto rate = checkNegRate(msg->connId, msg->ipAddr);
                                     if (!rate.allowed) {
+                                        PrometheusMetrics::getInstance().negRateLimited.fetch_add(1, std::memory_order_relaxed);
                                         rejectNeg(rate.global ? "rate-limited: server busy, retry later" : "rate-limited: too many requests, slow down");
                                         if (rate.global) {
                                             LI << "NEG global load-shed: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " global=" << rate.count;
@@ -617,7 +681,15 @@ void RelayServer::ingesterProcessNegentropy(lmdb::txn &txn, uint64_t connId, con
     if (cmd == "NEG-OPEN") {
         if (vals.size() < 4) throw herr("negentropy query missing elements");
 
-        auto maxFilterLimit = cfg().relay__negentropy__maxSyncEvents + 1;
+        const uint64_t defaultMaxSyncEvents = cfg().relay__negentropy__maxSyncEvents;
+        const uint64_t lowWotMaxSyncEvents = cfg().relay__negentropy__maxSyncEventsLowWot;
+        const uint64_t lowWotCap = (lowWotMaxSyncEvents > 0 && lowWotMaxSyncEvents < defaultMaxSyncEvents)
+            ? lowWotMaxSyncEvents
+            : defaultMaxSyncEvents;
+        const uint64_t maxSyncEvents = highWot ? defaultMaxSyncEvents : lowWotCap;
+        const uint64_t maxFilterLimit = (maxSyncEvents == std::numeric_limits<uint64_t>::max())
+            ? maxSyncEvents
+            : maxSyncEvents + 1;
 
         auto filterJson = vals[2];
         if (!filterJson.is_object()) throw herr("negentropy filter must be an object");
@@ -631,7 +703,7 @@ void RelayServer::ingesterProcessNegentropy(lmdb::txn &txn, uint64_t connId, con
 
         std::string negPayload = from_hex(jsonGetString(vals[3], "negentropy payload not a string"));
 
-        tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::NegOpen{std::move(sub), std::move(filterStr), std::move(negPayload), highWot}});
+        tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::NegOpen{std::move(sub), std::move(filterStr), std::move(negPayload), highWot, maxSyncEvents}});
     } else if (cmd == "NEG-MSG") {
         if (vals.size() < 3) throw herr("negentropy message missing elements");
 
