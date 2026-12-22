@@ -102,13 +102,13 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
         std::string reqKey = ipAddr;
         uint64_t reqLimit = (uint64_t)cfg().relay__maxReqPerIPPerDecaSec;
         auto authIt = rsctx.connIdToAuthStatus.find(connId);
-        if (authIt != rsctx.connIdToAuthStatus.end() && authIt->second.highWot) {
+        if (authIt != rsctx.connIdToAuthStatus.end() &&
+            authIt->second.highWot &&
+            cfg().relay__maxReqPerHighWotPerDecaSec > 0) {
             reqKey = authIt->second.pubkKey;
             check.highWot = true;
             check.pkHex = authIt->second.pubkHex;
-            if (cfg().relay__maxReqPerHighWotPerDecaSec > 0) {
-                reqLimit = (uint64_t)cfg().relay__maxReqPerHighWotPerDecaSec;
-            }
+            reqLimit = (uint64_t)cfg().relay__maxReqPerHighWotPerDecaSec;
         }
 
         const uint64_t win = hoytech::curr_time_us() / 10'000'000; // 10s window index
@@ -123,7 +123,6 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
             reqflood::global.windowStart = win;
             reqflood::global.count = 0;
         }
-        reqflood::global.count++;
 
         auto &w = reqflood::perIP[reqKey];
         if (w.windowStart != win) { w.windowStart = win; w.count = 0; }
@@ -132,7 +131,11 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
         if (reqLimit > 0 && w.count > reqLimit) {
             check.allowed = false;
             check.count = w.count;
-        } else if (cfg().relay__maxReqPerDecaSecGlobal > 0 && reqflood::global.count > cfg().relay__maxReqPerDecaSecGlobal) {
+            return check;
+        }
+
+        reqflood::global.count++;
+        if (cfg().relay__maxReqPerDecaSecGlobal > 0 && reqflood::global.count > cfg().relay__maxReqPerDecaSecGlobal) {
             check.allowed = false;
             check.global = true;
             check.count = reqflood::global.count;
@@ -185,11 +188,11 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                                 uint64_t eventLimit = (uint64_t)cfg().relay__maxEventPerIPPerDecaSec;
                                 std::string eventKey = msg->ipAddr;
                                 auto authIt = rsctx.connIdToAuthStatus.find(msg->connId);
-                                if (authIt != rsctx.connIdToAuthStatus.end() && authIt->second.highWot) {
+                                if (authIt != rsctx.connIdToAuthStatus.end() &&
+                                    authIt->second.highWot &&
+                                    cfg().relay__maxEventPerHighWotPerDecaSec > 0) {
                                     eventKey = authIt->second.pubkKey;
-                                    if (cfg().relay__maxEventPerHighWotPerDecaSec > 0) {
-                                        eventLimit = (uint64_t)cfg().relay__maxEventPerHighWotPerDecaSec;
-                                    }
+                                    eventLimit = (uint64_t)cfg().relay__maxEventPerHighWotPerDecaSec;
                                 }
                                 if (eventLimit > 0 && !eventflood::isLoopbackIP(msg->ipAddr)) {
                                     bool limited = false;
@@ -332,7 +335,7 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                 if (cfg().relay__auth__enabled && cfg().relay__auth__serviceUrl.size() > 0) {
                     auto challenge = rsctx.challengeGenerator.get();
                     auto inserted = rsctx.connIdToAuthStatus.emplace(msg->connId, challenge);
-                    if (inserted.second) inserted.first->second.highWotFlag = msg->highWotFlag;
+                    if (inserted.second) inserted.first->second.highWotState = msg->highWotState;
                     sendAuthChallenge(msg->connId, challenge);
                     PrometheusMetrics::getInstance().authChallenges.fetch_add(1, std::memory_order_relaxed);
                 }
@@ -499,8 +502,6 @@ void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, co
 
     auto &as = it->second;
 
-    if (as.isAuthed()) throw herr("already authenticated");
-
     bool foundChallenge = false;
     bool foundCorrectRelayUrl = false;
     const auto expectedRelayUrl = trimRelayUrl(cfg().relay__auth__serviceUrl);
@@ -520,6 +521,12 @@ void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, co
     if (!foundChallenge) throw herr("challenge string mismatch");
     if (!foundCorrectRelayUrl) throw herr("incorrect or missing relay tag, expected: " + cfg().relay__auth__serviceUrl);
 
+    if (as.isAuthed()) {
+        if (as.authed != packed.pubkey()) throw herr("already authenticated as different pubkey");
+        sendOKResponse(connId, to_hex(packed.id()), true, "already authenticated");
+        return;
+    }
+
     // set the connection as authenticated with this pubkey
     as.authed = packed.pubkey();
     auto pubkHex = to_hex(packed.pubkey());
@@ -531,7 +538,7 @@ void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, co
     as.highWot = wotReader.isHigh(pubkHex, cfg().relay__auth__wotDbPath, wotHigh);
     if (as.highWot) {
         as.pubkKey = "pk:" + pubkHex;
-        if (as.highWotFlag) as.highWotFlag->store(true, std::memory_order_relaxed);
+        if (as.highWotState) as.highWotState->setHighWotKey(as.pubkKey);
     } else {
         as.pubkKey.clear();
     }

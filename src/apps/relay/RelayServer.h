@@ -3,9 +3,12 @@
 #include <iostream>
 #include <memory>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstring>
 #include <mutex>
+#include <string_view>
 
 #include <hoytech/time.h>
 #include <hoytech/hex.h>
@@ -29,6 +32,27 @@
 
 
 
+struct ConnHighWotState {
+    static constexpr size_t kPubkKeyLen = 67; // "pk:" + 64 hex chars
+
+    std::atomic<bool> highWot{false};
+    std::array<char, kPubkKeyLen> pubkKey{};
+
+    void setHighWotKey(const std::string &key) {
+        if (key.size() != kPubkKeyLen) return;
+        std::memcpy(pubkKey.data(), key.data(), kPubkKeyLen);
+        highWot.store(true, std::memory_order_release);
+    }
+
+    bool isHighWot() const {
+        return highWot.load(std::memory_order_acquire);
+    }
+
+    std::string_view highWotKey() const {
+        return std::string_view(pubkKey.data(), kPubkKeyLen);
+    }
+};
+
 struct MsgWebsocket : NonCopyable {
     struct Send {
         uint64_t connId;
@@ -43,6 +67,7 @@ struct MsgWebsocket : NonCopyable {
     struct SendEventToBatch {
         RecipientList list;
         std::string evJson;
+        size_t next = 0;
     };
 
     struct GracefulShutdown {
@@ -62,7 +87,7 @@ struct MsgIngester : NonCopyable {
 
     struct NewConn {
         uint64_t connId;
-        std::shared_ptr<std::atomic<bool>> highWotFlag;
+        std::shared_ptr<ConnHighWotState> highWotState;
     };
 
     struct CloseConn {
@@ -192,7 +217,7 @@ struct AuthStatus {
     bool highWot = false;
     std::string pubkHex;
     std::string pubkKey;
-    std::shared_ptr<std::atomic<bool>> highWotFlag;
+    std::shared_ptr<ConnHighWotState> highWotState;
 
     AuthStatus(std::string_view c) {
         if (c.size() != 22) throw herr("challenge size not 22 bytes");
