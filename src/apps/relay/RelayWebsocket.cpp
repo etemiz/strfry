@@ -436,9 +436,9 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     std::deque<MsgWebsocket> pendingOutbox;
 
     std::function<void()> asyncCb = [&]{
-        if (pendingOutbox.empty()) {
+        {
             auto newMsgs = thr.inbox.pop_all_no_wait();
-            pendingOutbox.swap(newMsgs);
+            for (auto &newMsg : newMsgs) pendingOutbox.push_back(std::move(newMsg));
         }
 
         const bool compressFanoutEvents = cfg().relay__compression__fanoutEvents;
