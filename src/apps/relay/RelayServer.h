@@ -113,6 +113,8 @@ struct MsgWriter : NonCopyable {
         std::string packedStr;
         std::string jsonStr;
         Bytes32 authed;
+        std::string fairKey;
+        uint8_t fairPriority = 1;
     };
 
     struct CloseConn {

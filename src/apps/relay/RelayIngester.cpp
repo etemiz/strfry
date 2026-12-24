@@ -108,7 +108,7 @@ namespace eventflood {
 
     // Count only events that passed signature verification and were queued for
     // the writer. Invalid pre-signature traffic must not consume this budget.
-    static bool allowVerifiedGlobal() {
+    static bool allowVerifiedGlobal(uint64_t cost = 1) {
         const bool glCap = cfg().relay__maxEventPerDecaSecGlobal > 0;
         if (!glCap) return true;
         const uint64_t win = hoytech::curr_time_us() / 10'000'000;
@@ -117,7 +117,7 @@ namespace eventflood {
             verifiedGlobal.windowStart = win;
             verifiedGlobal.count = 0;
         }
-        verifiedGlobal.count++;
+        verifiedGlobal.count += cost;
         return verifiedGlobal.count <= (uint64_t)cfg().relay__maxEventPerDecaSecGlobal;
     }
 }
@@ -326,12 +326,16 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                                 if (cfg().relay__logging__invalidEvents) LI << "Rejected invalid event: " << e.what();
                             }
                             if (writerMsgs.size() > writerMsgsBefore &&
-                                !eventflood::isLoopbackIP(msg->ipAddr) &&
-                                !eventflood::allowVerifiedGlobal()) {
-                                writerMsgs.pop_back();
-                                sendOKResponse(msg->connId, eventflood::idOf(arr[1]), false,
-                                               "rate-limited: server busy, retry later");
-                                continue;
+                                !eventflood::isLoopbackIP(msg->ipAddr)) {
+                                const auto &addMsg = std::get<MsgWriter::AddEvent>(writerMsgs.back().msg);
+                                PackedEventView packed(addMsg.packedStr);
+                                const uint64_t eventCost = (isReplaceableKind(packed.kind()) || isParamReplaceableKind(packed.kind())) ? 3 : 1;
+                                if (!eventflood::allowVerifiedGlobal(eventCost)) {
+                                    writerMsgs.pop_back();
+                                    sendOKResponse(msg->connId, eventflood::idOf(arr[1]), false,
+                                                   "rate-limited: server busy, retry later");
+                                    continue;
+                                }
                             }
                         } else if (cmd == "AUTH") {
                             PROM_INC_CLIENT_MSG(cmd);
@@ -562,7 +566,24 @@ void RelayServer::ingesterProcessEvent(lmdb::txn &txn, RelayServerCtx &rsctx, ui
         }
     }
 
-    output.emplace_back(MsgWriter{MsgWriter::AddEvent{connId, std::move(ipAddr), std::move(packedStr), std::move(jsonStr), authedPubkey}});
+    std::string fairKey;
+    uint8_t fairPriority = 1;
+    if (eventflood::isLoopbackIP(ipAddr)) {
+        fairKey = "local:" + ipAddr;
+        fairPriority = 3;
+    } else {
+        auto authIt = rsctx.connIdToAuthStatus.find(connId);
+        if (authIt != rsctx.connIdToAuthStatus.end() &&
+            authIt->second.highWot &&
+            !authIt->second.pubkKey.empty()) {
+            fairKey = authIt->second.pubkKey;
+            fairPriority = 2;
+        } else {
+            fairKey = ipAddr.empty() ? "unknown" : ipAddr;
+        }
+    }
+
+    output.emplace_back(MsgWriter{MsgWriter::AddEvent{connId, std::move(ipAddr), std::move(packedStr), std::move(jsonStr), authedPubkey, std::move(fairKey), fairPriority}});
 }
 
 void RelayServer::ingesterProcessReq(lmdb::txn &txn, RelayServerCtx &rsctx, uint64_t connId, const tao::json::value &arr, bool countOnly, std::string &outSubIdStr) {

@@ -99,21 +99,28 @@ struct EventToWrite {
 };
 
 
-void writeEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, std::vector<EventToWrite> &evs, bool logDeletions = true, EphemeralStore *ephemeralStore = nullptr);
+void writeEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, std::vector<EventToWrite> &evs, bool logDeletions = true, EphemeralStore *ephemeralStore = nullptr, bool maintainNegentropy = true);
 bool deleteEventBasic(lmdb::txn &txn, uint64_t levId);
 
 template <typename C>
-uint64_t deleteEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, const C &levIds) {
+uint64_t deleteEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, const C &levIds, bool maintainNegentropy = true) {
     uint64_t numDeleted = 0;
 
-    neFilterCache.ctx(txn, [&](const std::function<void(const PackedEventView &, bool)> &updateNegentropy){
+    auto process = [&](const std::function<void(const PackedEventView &, bool)> &updateNegentropy){
         for (auto levId : levIds) {
             auto evToDel = env.lookup_Event(txn, levId);
             if (!evToDel) continue; // already deleted
             updateNegentropy(PackedEventView(evToDel->buf), false);
             if (deleteEventBasic(txn, levId)) numDeleted++;
         }
-    });
+    };
+
+    if (maintainNegentropy) {
+        neFilterCache.ctx(txn, process);
+    } else {
+        std::function<void(const PackedEventView &, bool)> noop = [](const PackedEventView &, bool){};
+        process(noop);
+    }
 
     return numDeleted;
 }

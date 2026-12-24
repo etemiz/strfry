@@ -255,7 +255,7 @@ static bool isEventABeforeEventB(const PackedEventView &a, const PackedEventView
 }
 
 
-void writeEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, std::vector<EventToWrite> &evs, bool logDeletions, EphemeralStore *ephemeralStore) {
+void writeEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, std::vector<EventToWrite> &evs, bool logDeletions, EphemeralStore *ephemeralStore, bool maintainNegentropy) {
     std::sort(evs.begin(), evs.end(), [](auto &a, auto &b) {
         auto aC = a.createdAt();
         auto bC = b.createdAt();
@@ -266,7 +266,7 @@ void writeEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, std::vect
     std::vector<uint64_t> levIdsToDelete;
     std::string tmpBuf;
 
-    neFilterCache.ctx(txn, [&](const std::function<void(const PackedEventView &, bool)> &updateNegentropy){
+    auto process = [&](const std::function<void(const PackedEventView &, bool)> &updateNegentropy){
         for (size_t i = 0; i < evs.size(); i++) {
             auto &ev = evs[i];
 
@@ -407,5 +407,12 @@ void writeEvents(lmdb::txn &txn, NegentropyFilterCache &neFilterCache, std::vect
 
             if (levIdsToDelete.size()) throw herr("unprocessed deletion");
         }
-    });
+    };
+
+    if (maintainNegentropy) {
+        neFilterCache.ctx(txn, process);
+    } else {
+        std::function<void(const PackedEventView &, bool)> noop = [](const PackedEventView &, bool){};
+        process(noop);
+    }
 }

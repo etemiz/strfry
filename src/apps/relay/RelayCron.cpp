@@ -64,7 +64,7 @@ void RelayServer::runCron() {
             auto txn = env.txn_rw();
             NegentropyFilterCache neFilterCache;
 
-            uint64_t numDeleted = deleteEvents(txn, neFilterCache, expiredLevIds);
+            uint64_t numDeleted = deleteEvents(txn, neFilterCache, expiredLevIds, cfg().relay__negentropy__enabled);
 
             txn.commit();
 
