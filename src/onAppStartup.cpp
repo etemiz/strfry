@@ -99,6 +99,8 @@ static void setRLimits() {
 lmdb::dbi negentropyDbi;
 
 void onAppStartup(lmdb::txn &txn, const std::string &cmd) {
+    if (cfg().dbParams__noSync) env.lmdb_env.set_flags(MDB_NOSYNC, true);
+
     dbCheck(txn, cmd);
 
     setRLimits();

@@ -128,6 +128,10 @@ config:
     desc: "Disables read-ahead when accessing the LMDB mapping. Reduces IO activity when DB size is larger than RAM."
     default: false
     noReload: true
+  - name: dbParams__noSync
+    desc: "Disables synchronous LMDB commits (MDB_NOSYNC). Faster commits but recent events may be lost or the DB may be corrupted on a host crash."
+    default: false
+    noReload: true
 
   - name: events__maxEventSize
     desc: "Maximum size of normalised JSON, in bytes"
