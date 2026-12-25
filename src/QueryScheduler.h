@@ -41,15 +41,9 @@ struct QueryScheduler : NonCopyable {
         return true;
     }
 
-    struct QueryEntry {
-        DBQuery *query = nullptr;
-        bool light = false;
-    };
-
     struct Bucket {
-        std::deque<QueryEntry> light;
-        std::deque<QueryEntry> heavy;
-        uint8_t priority = 1;
+        std::deque<DBQuery *> light;
+        std::deque<DBQuery *> heavy;
         bool inLight = false;
         bool inHeavy = false;
     };
@@ -76,26 +70,24 @@ struct QueryScheduler : NonCopyable {
     }
 
     void queueIfNeeded(const std::string &key, Bucket &bucket) {
+        // Each class uses the priority of its next query, never the maximum
+        // priority of the clients sharing the key.
         if (!bucket.inLight && !bucket.light.empty()) {
-            lightQ[bucket.priority].push_back(key);
+            lightQ[clampPriority(bucket.light.front()->sub.fairPriority)].push_back(key);
             bucket.inLight = true;
         }
         if (!bucket.inHeavy && !bucket.heavy.empty()) {
-            heavyQ[bucket.priority].push_back(key);
+            heavyQ[clampPriority(bucket.heavy.front()->sub.fairPriority)].push_back(key);
             bucket.inHeavy = true;
         }
     }
 
     void enqueueQuery(DBQuery *q) {
         const std::string &key = q->sub.fairKey;
-        const uint8_t priority = clampPriority(q->sub.fairPriority);
-        auto [it, inserted] = buckets.try_emplace(key);
+        auto it = buckets.try_emplace(key).first;
         auto &bucket = it->second;
-        if (inserted) bucket.priority = priority;
-        else if (priority > bucket.priority) bucket.priority = priority;
-        QueryEntry entry{q, q->fairLight};
-        if (q->fairLight) bucket.light.push_back(entry);
-        else bucket.heavy.push_back(entry);
+        if (q->fairLight) bucket.light.push_back(q);
+        else bucket.heavy.push_back(q);
         ++runningCount;
         queueIfNeeded(it->first, bucket);
     }
@@ -124,12 +116,7 @@ struct QueryScheduler : NonCopyable {
                 continue;
             }
 
-            if (bucket.priority != slot.priority) {
-                queueIfNeeded(it->first, bucket);
-                continue;
-            }
-
-            DBQuery *q = classQueue.front().query;
+            DBQuery *q = classQueue.front();
             classQueue.pop_front();
             --runningCount;
             queueIfNeeded(key, bucket);

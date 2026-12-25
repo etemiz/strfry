@@ -111,19 +111,20 @@ namespace eventflood {
         return false;
     }
 
-    // Count only events that passed signature verification and were queued for
-    // the writer. Invalid pre-signature traffic must not consume this budget.
-    static bool allowVerifiedGlobal(uint64_t cost = 1) {
-        const bool glCap = cfg().relay__maxEventPerDecaSecGlobal > 0;
-        if (!glCap) return true;
+    // Charge only verified events that have reserved writer capacity and fit
+    // in this window. A rejected higher-cost event leaves the remainder intact.
+    static bool chargeVerifiedGlobal(uint64_t cost) {
+        const uint64_t limit = cfg().relay__maxEventPerDecaSecGlobal;
+        if (limit == 0) return true;
         const uint64_t win = hoytech::curr_time_us() / 10'000'000;
         std::lock_guard<std::mutex> lock(mtx);
         if (verifiedGlobal.windowStart != win) {
             verifiedGlobal.windowStart = win;
             verifiedGlobal.count = 0;
         }
+        if (cost > limit || verifiedGlobal.count > limit - cost) return false;
         verifiedGlobal.count += cost;
-        return verifiedGlobal.count <= (uint64_t)cfg().relay__maxEventPerDecaSecGlobal;
+        return true;
     }
 }
 
@@ -193,13 +194,13 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
         std::string negKey = ipAddr;
         uint64_t negLimit = (uint64_t)cfg().relay__maxNegPerIPPerDecaSec;
         auto authIt = rsctx.connIdToAuthStatus.find(connId);
-        if (authIt != rsctx.connIdToAuthStatus.end() &&
-            authIt->second.highWot &&
-            cfg().relay__maxNegPerHighWotPerDecaSec > 0) {
+        if (authIt != rsctx.connIdToAuthStatus.end() && authIt->second.highWot) {
             negKey = authIt->second.pubkKey;
             check.highWot = true;
             check.pkHex = authIt->second.pubkHex;
-            negLimit = (uint64_t)cfg().relay__maxNegPerHighWotPerDecaSec;
+            // Inherit only the limit; high-WoT clients keep a per-pubkey bucket.
+            const uint64_t highWotLimit = cfg().relay__maxNegPerHighWotPerDecaSec;
+            if (highWotLimit > 0) negLimit = highWotLimit;
         }
 
         const uint64_t win = hoytech::curr_time_us() / 10'000'000;
@@ -375,19 +376,6 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                                                false, std::string("invalid: ") + e.what());
                                 if (cfg().relay__logging__invalidEvents) LI << "Rejected invalid event: " << e.what();
                             }
-                            if (writerMsgs.size() > writerMsgsBefore &&
-                                !eventflood::isLoopbackIP(msg->ipAddr)) {
-                                const auto &addMsg = std::get<MsgWriter::AddEvent>(writerMsgs.back().msg);
-                                PackedEventView packed(addMsg.packedStr);
-                                const uint64_t eventCost = (isReplaceableKind(packed.kind()) || isParamReplaceableKind(packed.kind())) ? 3 : 1;
-                                if (!eventflood::allowVerifiedGlobal(eventCost)) {
-                                    writerMsgs.pop_back();
-                                    sendOKResponse(msg->connId, eventflood::idOf(arr[1]), false,
-                                                   "rate-limited: server busy, retry later");
-                                    flushWriterMsgs();
-                                    continue;
-                                }
-                            }
                             if (writerMsgs.size() > writerMsgsBefore) {
                                 auto &add = std::get<MsgWriter::AddEvent>(writerMsgs.back().msg);
                                 add.connState = msg->connState;
@@ -404,6 +392,17 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                                             : "rate-limited: server busy, retry later");
                                     flushWriterMsgs();
                                     continue;
+                                }
+                                if (!eventflood::isLoopbackIP(msg->ipAddr)) {
+                                    PackedEventView packed(add.packedStr);
+                                    const uint64_t eventCost = (isReplaceableKind(packed.kind()) || isParamReplaceableKind(packed.kind())) ? 3 : 1;
+                                    if (!eventflood::chargeVerifiedGlobal(eventCost)) {
+                                        writerMsgs.pop_back(); // Releases the writer reservation.
+                                        sendOKResponse(msg->connId, eventflood::idOf(arr[1]), false,
+                                                       "rate-limited: server busy, retry later");
+                                        flushWriterMsgs();
+                                        continue;
+                                    }
                                 }
                             }
                         } else if (cmd == "AUTH") {

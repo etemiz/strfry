@@ -7,6 +7,7 @@
 #include "Favicon.h"
 #include "Bech32Utils.h"
 
+#include <array>
 #include <mutex>
 #include <unordered_map>
 #include <cstring>
@@ -338,30 +339,28 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     };
 
     auto enqueueFanout = [&](MsgWebsocket::SendEventToBatch &&batch) {
-        struct Group {
-            uint8_t priority = 1;
-            std::vector<ConnIdSubId> recipients;
-        };
-        flat_hash_map<std::string, Group> groups;
+        // Split recipients by priority too, but enqueue every slice on its
+        // original IP key so earlier replies and later events stay ordered.
+        std::array<flat_hash_map<std::string, std::vector<ConnIdSubId>>, 4> groups;
 
         for (const auto &item : batch.list) {
             auto cit = connIdToConnection.find(item.connId);
             if (cit == connIdToConnection.end() || cit->second->closing) continue;
             const uint8_t priority = priorityForConnection(*cit->second);
-            auto &group = groups[cit->second->fairKey];
-            if (group.recipients.empty()) group.priority = priority;
-            else if (priority > group.priority) group.priority = priority;
-            group.recipients.push_back(item);
+            groups[priority][cit->second->fairKey].push_back(item);
         }
-        if (groups.empty()) return;
 
         const uint64_t payloadBytes = sizeof(FanoutPayload) + batch.evJson.capacity();
         size_t totalBytes = payloadBytes;
-        for (const auto &[key, group] : groups) {
-            totalBytes += sizeof(OutboxEntry) + sizeof(OutboxEntry::FanoutData) +
-                group.recipients.capacity() * sizeof(ConnIdSubId) + key.capacity();
+        size_t sliceCount = 0;
+        for (const auto &byKey : groups) {
+            sliceCount += byKey.size();
+            for (const auto &[key, recipients] : byKey) {
+                totalBytes += sizeof(OutboxEntry) + sizeof(OutboxEntry::FanoutData) +
+                    recipients.capacity() * sizeof(ConnIdSubId) + key.capacity();
+            }
         }
-        const size_t sliceCount = groups.size();
+        if (sliceCount == 0) return;
 
         while (pendingBytes + totalBytes > kMaxPendingBytes || outbox.size() + sliceCount > kMaxPendingMsgs) {
             if (evictLargestPendingConn()) continue;
@@ -381,23 +380,25 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         });
         pendingBytes += payloadBytes;
 
-        for (auto &[key, group] : groups) {
-            OutboxEntry entry;
-            entry.kind = OutboxEntry::Kind::Fanout;
-            entry.connId = 0;
-            entry.fanout = true;
-            entry.order = ++outboxOrder;
-            entry.fairKey = key;
-            entry.fairPriority = group.priority;
-            OutboxEntry::FanoutData data;
-            data.payload = payload;
-            data.recipients = std::move(group.recipients);
-            data.next = 0;
-            entry.bytes = sizeof(OutboxEntry) + sizeof(OutboxEntry::FanoutData) +
-                data.recipients.capacity() * sizeof(ConnIdSubId) + entry.fairKey.capacity();
-            entry.data = std::move(data);
-            pendingBytes += entry.bytes;
-            outbox.enqueue(std::move(entry), key, group.priority);
+        for (uint8_t priority = 1; priority < groups.size(); ++priority) {
+            for (auto &[key, recipients] : groups[priority]) {
+                OutboxEntry entry;
+                entry.kind = OutboxEntry::Kind::Fanout;
+                entry.connId = 0;
+                entry.fanout = true;
+                entry.order = ++outboxOrder;
+                entry.fairKey = key;
+                entry.fairPriority = priority;
+                OutboxEntry::FanoutData data;
+                data.payload = payload;
+                data.recipients = std::move(recipients);
+                data.next = 0;
+                entry.bytes = sizeof(OutboxEntry) + sizeof(OutboxEntry::FanoutData) +
+                    data.recipients.capacity() * sizeof(ConnIdSubId) + entry.fairKey.capacity();
+                entry.data = std::move(data);
+                pendingBytes += entry.bytes;
+                outbox.enqueue(std::move(entry), key, priority);
+            }
         }
     };
 

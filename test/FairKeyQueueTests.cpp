@@ -100,21 +100,31 @@ int main() {
     }
 
     {
-        // Updating priority on an existing key moves it when the old slot pops.
+        // An ordinary reply ahead of a high-priority reply keeps its own
+        // priority, and ordinary traffic behind it does not inherit the boost.
         FairKeyQueue<Item> q;
-        q.enqueue(Item{"k", 0, false}, "k", 1);
-        q.enqueue(Item{"normal", 0, false}, "normal", 1);
-        q.enqueue(Item{"k", 1, false}, "k", 2);
-        int high = 0, normal = 0;
+        q.enqueue(Item{"peer", 0, false}, "peer", 1);
+        q.enqueue(Item{"shared", 0, false}, "shared", 1);
+        q.enqueue(Item{"shared", 1, false}, "shared", 2);
+        for (uint64_t i = 2; i < 100; ++i) {
+            q.enqueue(Item{"shared", i, false}, "shared", 1);
+            q.enqueue(Item{"peer", i, false}, "peer", 1);
+        }
+        auto peer = q.popNext();
+        assert(peer && peer->key == "peer");
+        auto ordinary = q.popNext();
+        assert(ordinary && ordinary->key == "shared" && ordinary->seq == 0);
+        auto trusted = q.popNext();
+        assert(trusted && trusted->key == "shared" && trusted->seq == 1);
+
+        int shared = 0, normal = 0;
         for (int i = 0; i < 40; ++i) {
-            q.enqueue(Item{"normal", (uint64_t)i, false}, "normal", 1);
-            q.enqueue(Item{"k", (uint64_t)i, false}, "k", 2);
             auto item = q.popNext();
             assert(item);
-            if (item->key == "k") ++high;
+            if (item->key == "shared") ++shared;
             else ++normal;
         }
-        assert(high > normal);
+        assert(shared == normal);
     }
 
     {
@@ -149,7 +159,7 @@ int main() {
         assert(q.empty());
     }
     {
-        // Removing one bucket must preserve another upgraded bucket and FIFO.
+        // Removing one bucket must preserve another bucket's mixed-priority FIFO.
         FairKeyQueue<Item> q;
         q.enqueue(Item{"gone", 0, false}, "gone", 1);
         q.enqueue(Item{"live", 1, false}, "live", 1);
