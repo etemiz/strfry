@@ -116,6 +116,32 @@ void verifyNostrEventJsonSize(std::string_view jsonStr) {
     if (jsonStr.size() > cfg().events__maxEventSize) throw herr("event too large: ", jsonStr.size());
 }
 
+namespace {
+bool kindInExceptionList(std::string_view kindsStr, uint64_t kind) {
+    while (!kindsStr.empty()) {
+        auto comma = kindsStr.find(',');
+        auto tok = kindsStr.substr(0, comma);
+
+        while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
+        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+
+        uint64_t v = 0;
+        bool valid = !tok.empty();
+        for (char c : tok) {
+            if (c < '0' || c > '9') { valid = false; break; }
+            uint64_t digit = (uint64_t)(c - '0');
+            if (v > (MAX_U64 - digit) / 10) { valid = false; break; }
+            v = v * 10 + digit;
+        }
+        if (valid && v == kind) return true;
+
+        if (comma == std::string_view::npos) break;
+        kindsStr.remove_prefix(comma + 1);
+    }
+    return false;
+}
+}
+
 void verifyEventTimestamp(PackedEventView packed) {
     auto now = hoytech::curr_time_s();
     auto ts = packed.created_at();
@@ -128,6 +154,15 @@ void verifyEventTimestamp(PackedEventView packed) {
     // overflows
     if (earliest > now) earliest = 0;
     if (latest < now) latest = MAX_U64 - 1;
+
+    if (ts < earliest && !isEphemeral) {
+        std::string_view excKinds = cfg().events__rejectEventsOlderThanSecondsExceptionKinds;
+        if (!excKinds.empty() && kindInExceptionList(excKinds, packed.kind())) {
+            uint64_t excEarliest = now - cfg().events__rejectEventsOlderThanSecondsExceptionSeconds;
+            if (excEarliest > now) excEarliest = 0;
+            if (excEarliest < earliest) earliest = excEarliest;
+        }
+    }
 
     if (ts < earliest) throw herr(isEphemeral ? "ephemeral event expired" : "created_at too early");
     if (ts > latest) throw herr("created_at too late");

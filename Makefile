@@ -32,3 +32,31 @@ test-ephemeral-fuzz: build/ephemeral_store_fuzz
 
 build/ephemeral_store_fuzz: test/EphemeralStoreFuzz.cpp src/EphemeralStore.h build/golpe.h
 	$(CXX) $(CXXFLAGS) $(INCS) $< -o $@ $(LDLIBS)
+
+.PHONY: test-writer-admission
+test-writer-admission: build/writer_admission_tests
+	build/writer_admission_tests
+
+build/writer_admission_tests: test/WriterAdmissionTests.cpp src/apps/relay/WriterAdmission.h
+	$(CXX) $(CXXFLAGS) $(INCS) $< -o $@ -pthread
+
+.PHONY: test-fair-writer-queue
+test-fair-writer-queue: build/fair_writer_queue_tests
+	build/fair_writer_queue_tests
+
+build/fair_writer_queue_tests: test/FairWriterQueueTests.cpp src/apps/relay/FairWriterQueue.h src/apps/relay/WriterAdmission.h
+	$(CXX) $(CXXFLAGS) $(INCS) $< -o $@ -pthread
+
+.PHONY: test-fair-key-queue
+test-fair-key-queue: build/fair_key_queue_tests
+	build/fair_key_queue_tests
+
+build/fair_key_queue_tests: test/FairKeyQueueTests.cpp src/apps/relay/FairKeyQueue.h
+	$(CXX) $(CXXFLAGS) $(INCS) $< -o $@ -pthread
+
+.PHONY: test-conn-limiter
+test-conn-limiter: build/conn_limiter_tests
+	build/conn_limiter_tests
+
+build/conn_limiter_tests: test/ConnLimiterTests.cpp src/apps/relay/ConnLimiter.h
+	$(CXX) $(CXXFLAGS) $(INCS) $< -o $@ -pthread

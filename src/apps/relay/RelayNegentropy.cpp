@@ -4,6 +4,7 @@
 #include <negentropy/storage/SubRange.h>
 
 #include "RelayServer.h"
+#include "FairKeyQueue.h"
 #include "QueryScheduler.h"
 
 
@@ -184,6 +185,14 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
         sendToConn(connId, tao::json::to_string(tao::json::value::array({"NEG-ERR", subId.str(), error})));
     };
 
+    auto closeAllSessions = [&]() {
+        std::vector<std::pair<uint64_t, SubId>> sessions;
+        for (const auto &[connId, connViews] : views.conns) {
+            for (const auto &[subId, view] : connViews) sessions.emplace_back(connId, subId);
+        }
+        for (const auto &[connId, subId] : sessions) closeSession(connId, subId, "negentropy disabled");
+    };
+
 
     auto handleReconcile = [&](uint64_t connId, const SubId &subId, negentropy::StorageBase &storage, const std::string &msg) -> bool {
         std::string resp;
@@ -251,6 +260,7 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
 
 
     queries.ensureExists = false;
+    FairKeyQueue<MsgNegentropy> fairQueue;
 
     queries.onEventBatch = [&](lmdb::txn &txn, const auto &sub, const std::vector<uint64_t> &levIds){
         auto *userView = views.findView(sub.connId, sub.subId);
@@ -375,7 +385,39 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
 
 
     while(1) {
-        auto newMsgs = queries.running.empty() ? thr.inbox.pop_all() : thr.inbox.pop_all_no_wait();
+        {
+            auto drained = (fairQueue.empty() && queries.empty()) ? thr.inbox.pop_all() : thr.inbox.pop_all_no_wait();
+            for (auto &m : drained) {
+                std::string key;
+                uint8_t priority = 1;
+                uint64_t connId = 0;
+                if (auto *msg = std::get_if<MsgNegentropy::NegOpen>(&m.msg)) {
+                    connId = msg->sub.connId;
+                    key = msg->sub.fairKey.empty() ? msg->fairKey : msg->sub.fairKey;
+                    priority = msg->sub.fairKey.empty() ? msg->fairPriority : msg->sub.fairPriority;
+                } else if (auto *msg = std::get_if<MsgNegentropy::NegMsg>(&m.msg)) {
+                    connId = msg->connId;
+                    key = msg->fairKey;
+                    priority = msg->fairPriority;
+                } else if (auto *msg = std::get_if<MsgNegentropy::NegClose>(&m.msg)) {
+                    connId = msg->connId;
+                    key = msg->fairKey;
+                    priority = msg->fairPriority;
+                } else if (auto *msg = std::get_if<MsgNegentropy::CloseConn>(&m.msg)) {
+                    connId = msg->connId;
+                    key = msg->fairKey;
+                    priority = msg->fairPriority;
+                } else {
+                    key = "global";
+                    priority = 3;
+                }
+                if (key.empty()) key = connId ? "conn:" + std::to_string(connId) : "global";
+                fairQueue.enqueue(std::move(m), std::move(key), priority);
+            }
+        }
+
+        std::vector<MsgNegentropy> newMsgs;
+        if (auto next = fairQueue.popNext()) newMsgs.push_back(std::move(*next));
 
         auto txn = env.txn_ro();
 
@@ -383,6 +425,10 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
             if (auto msg = std::get_if<MsgNegentropy::NegOpen>(&newMsg.msg)) {
                 auto connId = msg->sub.connId;
                 auto subId = msg->sub.subId;
+                if (!cfg().relay__negentropy__enabled) {
+                    closeSession(connId, subId, "negentropy disabled");
+                    continue;
+                }
                 std::optional<uint64_t> treeId;
 
                 env.foreach_NegentropyFilter(txn, [&](auto &f){
@@ -430,6 +476,10 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
                     }
                 }
             } else if (auto msg = std::get_if<MsgNegentropy::NegMsg>(&newMsg.msg)) {
+                if (!cfg().relay__negentropy__enabled) {
+                    closeSession(msg->connId, msg->subId, "negentropy disabled");
+                    continue;
+                }
                 auto *userView = views.findView(msg->connId, msg->subId);
                 if (!userView) {
                     PROM_INC_RELAY_MSG("NEG-ERR");
@@ -463,7 +513,10 @@ void RelayServer::runNegentropy(ThreadPool<MsgNegentropy>::Thread &thr) {
                 queries.closeConn(msg->connId);
                 views.closeConn(msg->connId);
             } else if (std::get_if<MsgNegentropy::Expire>(&newMsg.msg)) {
-                views.expireIdle(queries, NegentropyViews::kIdleTimeoutUs);
+                if (cfg().relay__negentropy__enabled) views.expireIdle(queries, NegentropyViews::kIdleTimeoutUs);
+                else closeAllSessions();
+            } else if (std::get_if<MsgNegentropy::Disable>(&newMsg.msg)) {
+                closeAllSessions();
             }
         }
 

@@ -1,134 +1,17 @@
 #include "RelayServer.h"
 
+#include "FairWriterQueue.h"
 #include "PluginEventSifter.h"
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <deque>
-#include <optional>
-#include <unordered_map>
 
 
 namespace {
 constexpr std::size_t kWriteFlushMaxEvents = 64;
 constexpr auto kWriteFlushInterval = std::chrono::milliseconds(100);
-constexpr std::size_t kFairLightBucketDepth = 4;
-constexpr std::size_t kFairMaxQueuedPerKeyNormal = 1024;
-constexpr std::size_t kFairMaxQueuedPerKeyHighWot = 4096;
-constexpr std::size_t kFairMaxQueuedPerKeyLocal = 128;
-constexpr std::size_t kFairMaxQueuedTotal = 50000;
-constexpr uint8_t kFairMaxPriority = 3;
-
 using HistTimer = PrometheusMetrics::HistTimer;
-
-struct FairWriterQueue {
-    struct Bucket {
-        std::deque<MsgWriter> msgs;
-        uint8_t priority = 1;
-        uint8_t queuedClass = 0; // 0 = none, 1 = light, 2 = heavy
-    };
-
-    std::unordered_map<std::string, Bucket> buckets;
-    std::array<std::deque<std::string>, kFairMaxPriority + 1> lightQ;
-    std::array<std::deque<std::string>, kFairMaxPriority + 1> heavyQ;
-    std::size_t totalQueued = 0;
-
-    bool empty() const { return totalQueued == 0; }
-
-    static std::size_t maxPerKey(uint8_t priority) {
-        if (priority >= 3) return kFairMaxQueuedPerKeyLocal;
-        if (priority == 2) return kFairMaxQueuedPerKeyHighWot;
-        return kFairMaxQueuedPerKeyNormal;
-    }
-
-    bool enqueue(MsgWriter &&msg, std::string &rejectReason) {
-        auto *add = std::get_if<MsgWriter::AddEvent>(&msg.msg);
-        if (!add) return false;
-
-        uint8_t priority = add->fairPriority;
-        if (priority == 0) priority = 1;
-        if (priority > kFairMaxPriority) priority = kFairMaxPriority;
-
-        if (totalQueued >= kFairMaxQueuedTotal) {
-            rejectReason = "rate-limited: server busy, retry later";
-            return false;
-        }
-
-        std::string key = add->fairKey;
-        auto it = buckets.find(key);
-        if (it != buckets.end()) {
-            if (it->second.msgs.size() >= maxPerKey(priority)) {
-                rejectReason = "rate-limited: too many events, slow down";
-                return false;
-            }
-            it->second.msgs.emplace_back(std::move(msg));
-            totalQueued++;
-            return true;
-        }
-
-        Bucket bucket;
-        bucket.priority = priority;
-        bucket.msgs.emplace_back(std::move(msg));
-        bucket.queuedClass = 1;
-        buckets.emplace(key, std::move(bucket));
-        lightQ[priority].push_back(std::move(key));
-        totalQueued++;
-        return true;
-    }
-
-    std::optional<MsgWriter> popNext(const flat_hash_set<uint64_t> &closedConns) {
-        for (int pass = 0; pass < 2; pass++) {
-            auto &queues = pass == 0 ? lightQ : heavyQ;
-            for (int priority = kFairMaxPriority; priority >= 1; priority--) {
-                while (!queues[priority].empty()) {
-                    std::string key = std::move(queues[priority].front());
-                    queues[priority].pop_front();
-
-                    auto it = buckets.find(key);
-                    if (it == buckets.end()) continue;
-
-                    auto &bucket = it->second;
-                    bucket.queuedClass = 0;
-
-                    if (pass == 0 && bucket.msgs.size() > kFairLightBucketDepth) {
-                        bucket.queuedClass = 2;
-                        heavyQ[bucket.priority].push_back(std::move(key));
-                        continue;
-                    }
-
-                    std::optional<MsgWriter> out;
-                    while (!bucket.msgs.empty()) {
-                        auto *add = std::get_if<MsgWriter::AddEvent>(&bucket.msgs.front().msg);
-                        if (add && closedConns.contains(add->connId)) {
-                            bucket.msgs.pop_front();
-                            totalQueued--;
-                            continue;
-                        }
-                        out.emplace(std::move(bucket.msgs.front()));
-                        bucket.msgs.pop_front();
-                        totalQueued--;
-                        break;
-                    }
-
-                    if (bucket.msgs.empty()) {
-                        buckets.erase(it);
-                    } else if (bucket.msgs.size() <= kFairLightBucketDepth) {
-                        bucket.queuedClass = 1;
-                        lightQ[bucket.priority].push_back(std::move(key));
-                    } else {
-                        bucket.queuedClass = 2;
-                        heavyQ[bucket.priority].push_back(std::move(key));
-                    }
-
-                    if (out) return out;
-                }
-            }
-        }
-
-        return std::nullopt;
-    }
-};
 }
 
 
@@ -140,9 +23,7 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
     uint64_t nextAcceptedOrder = 0;
     auto lastRamEvictionLog = std::chrono::steady_clock::now() - std::chrono::seconds(60);
 
-    FairWriterQueue fairQueue;
-    flat_hash_set<uint64_t> closedConns;
-    auto lastClosedPrune = std::chrono::steady_clock::now();
+    FairWriterQueue<MsgWriter> fairQueue;
     bool lastNegentropyEnabled = cfg().relay__negentropy__enabled;
     if (!lastNegentropyEnabled) LI << "negentropy disabled: skipping precomputed tree maintenance";
 
@@ -361,20 +242,11 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
             pm.writerBatchesTotal.fetch_add(1, std::memory_order_relaxed);
 
             for (auto &newMsg : drained) {
-                if (auto *closeMsg = std::get_if<MsgWriter::CloseConn>(&newMsg.msg)) {
-                    closedConns.insert(closeMsg->connId);
-                    continue;
-                }
                 auto *add = std::get_if<MsgWriter::AddEvent>(&newMsg.msg);
                 if (!add) continue;
-                if (closedConns.contains(add->connId)) continue;
+                if (add->connState && add->connState->isClosed()) continue;
 
-                std::string rejectReason;
-                if (!fairQueue.enqueue(std::move(newMsg), rejectReason) && !rejectReason.empty()) {
-                    PackedEventView packed(add->packedStr);
-                    auto eventIdHex = to_hex(packed.id());
-                    sendOKResponse(add->connId, eventIdHex, false, rejectReason);
-                }
+                fairQueue.enqueue(std::move(newMsg));
             }
         };
 
@@ -382,17 +254,11 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
             bool negentropyEnabled = cfg().relay__negentropy__enabled;
             if (negentropyEnabled != lastNegentropyEnabled) {
                 if (negentropyEnabled) {
-                    LW << "negentropy re-enabled: existing precomputed trees may be stale; rebuild with strfry negentropy build";
+                    LW << "negentropy re-enabled: precomputed trees may be stale; a clean rebuild is required (negentropy build does not remove deleted entries)";
                 } else {
                     LI << "negentropy disabled: skipping precomputed tree maintenance";
                 }
                 lastNegentropyEnabled = negentropyEnabled;
-            }
-
-            auto now = std::chrono::steady_clock::now();
-            if (now - lastClosedPrune >= std::chrono::seconds(60)) {
-                closedConns.clear();
-                lastClosedPrune = now;
             }
 
             if (fairQueue.empty()) {
@@ -406,7 +272,7 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                 drainInbox(false);
             }
 
-            auto currentMsgOpt = fairQueue.popNext(closedConns);
+            auto currentMsgOpt = fairQueue.popNext();
             if (!currentMsgOpt) continue;
             MsgWriter &currentMsg = *currentMsgOpt;
 

@@ -138,6 +138,12 @@ config:
   - name: events__rejectEventsOlderThanSeconds
     desc: "Events older than this will be rejected"
     default: 94608000 # 3 years
+  - name: events__rejectEventsOlderThanSecondsExceptionKinds
+    desc: "Comma-separated event kinds allowed to use the exception older limit"
+    default: ""
+  - name: events__rejectEventsOlderThanSecondsExceptionSeconds
+    desc: "Events older than rejectEventsOlderThanSeconds but within this many seconds are accepted for exception kinds"
+    default: 31536000 # 1 year
   - name: events__rejectEphemeralEventsOlderThanSeconds
     desc: "Ephemeral events older than this will be rejected"
     default: 60

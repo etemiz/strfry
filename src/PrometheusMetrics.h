@@ -142,6 +142,8 @@ public:
     std::atomic<uint64_t> authChallenges{0};
     std::atomic<uint64_t> authSuccess{0};
     std::atomic<uint64_t> authFail{0};
+    std::atomic<uint64_t> connLimitIPRejects{0};
+    std::atomic<uint64_t> connLimitHighWotRejects{0};
 
     // Negentropy throttling and scan cost
     std::atomic<uint64_t> negRateLimited{0};
@@ -223,6 +225,10 @@ public:
         out << "# HELP nostr_auth_fail_total Failed NIP-42 AUTH commands\n";
         out << "# TYPE nostr_auth_fail_total counter\n";
         out << "nostr_auth_fail_total " << authFail.load() << "\n";
+        out << "# HELP nostr_conn_limit_rejects_total WebSocket connections closed by connection limits\n";
+        out << "# TYPE nostr_conn_limit_rejects_total counter\n";
+        out << "nostr_conn_limit_rejects_total{scope=\"ip\"} " << connLimitIPRejects.load() << "\n";
+        out << "nostr_conn_limit_rejects_total{scope=\"pubkey\"} " << connLimitHighWotRejects.load() << "\n";
 
         out << "# HELP nostr_negentropy_rate_limited_total NEG-OPEN/NEG-MSG rejected by NEG rate limits\n";
         out << "# TYPE nostr_negentropy_rate_limited_total counter\n";

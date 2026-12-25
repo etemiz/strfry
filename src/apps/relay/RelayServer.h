@@ -29,6 +29,8 @@
 #include "Decompressor.h"
 #include "PrometheusMetrics.h"
 #include "WotReader.h"
+#include "WriterAdmission.h"
+#include "ConnLimiter.h"
 
 
 
@@ -37,6 +39,7 @@ struct ConnHighWotState {
     static constexpr size_t kPubkKeyLen = 67; // "pk:" + 64 hex chars
 
     std::atomic<bool> highWot{false};
+    std::atomic<bool> closed{false};
     std::array<char, kPubkKeyLen> pubkKey{};
 
     void setHighWotKey(const std::string &key) {
@@ -48,6 +51,8 @@ struct ConnHighWotState {
     bool isHighWot() const {
         return highWot.load(std::memory_order_acquire);
     }
+
+    bool isClosed() const { return closed.load(std::memory_order_acquire); }
 
     std::string_view highWotKey() const {
         return std::string_view(pubkKey.data(), kPubkKeyLen);
@@ -77,10 +82,15 @@ struct MsgWebsocket : NonCopyable {
         bool compress = false;
     };
 
+    struct Close {
+        uint64_t connId;
+        std::string reason;
+    };
+
     struct GracefulShutdown {
     };
 
-    using Var = std::variant<Send, SendBinary, SendEventToBatch, SendEventList, GracefulShutdown>;
+    using Var = std::variant<Send, SendBinary, SendEventToBatch, SendEventList, GracefulShutdown, Close>;
     Var msg;
     MsgWebsocket(Var &&msg_) : msg(std::move(msg_)) {}
 };
@@ -90,15 +100,22 @@ struct MsgIngester : NonCopyable {
         uint64_t connId;
         std::string ipAddr;
         std::string payload;
+        std::shared_ptr<ConnHighWotState> connState;
+        std::string fairKey;
+        uint8_t fairPriority = 1;
     };
 
     struct NewConn {
         uint64_t connId;
         std::shared_ptr<ConnHighWotState> highWotState;
+        std::string fairKey;
+        uint8_t fairPriority = 1;
     };
 
     struct CloseConn {
         uint64_t connId;
+        std::string fairKey;
+        uint8_t fairPriority = 1;
     };
 
     using Var = std::variant<ClientMessage, NewConn, CloseConn>;
@@ -115,13 +132,11 @@ struct MsgWriter : NonCopyable {
         Bytes32 authed;
         std::string fairKey;
         uint8_t fairPriority = 1;
+        std::shared_ptr<ConnHighWotState> connState;
+        WriterAdmission::Reservation reservation;
     };
 
-    struct CloseConn {
-        uint64_t connId;
-    };
-
-    using Var = std::variant<AddEvent, CloseConn>;
+    using Var = std::variant<AddEvent>;
     Var msg;
     MsgWriter(Var &&msg_) : msg(std::move(msg_)) {}
 };
@@ -135,10 +150,14 @@ struct MsgReqWorker : NonCopyable {
         uint64_t connId;
         SubId subId;
         std::string error{};
+        std::string fairKey;
+        uint8_t fairPriority = 1;
     };
 
     struct CloseConn {
         uint64_t connId;
+        std::string fairKey;
+        uint8_t fairPriority = 1;
     };
 
     using Var = std::variant<NewSub, RemoveSub, CloseConn>;
@@ -173,10 +192,14 @@ struct MsgReqMonitor : NonCopyable {
         uint64_t connId;
         SubId subId;
         std::string error{};
+        std::string fairKey;
+        uint8_t fairPriority = 1;
     };
 
     struct CloseConn {
         uint64_t connId;
+        std::string fairKey;
+        uint8_t fairPriority = 1;
     };
 
     struct DBChange {
@@ -202,28 +225,39 @@ struct MsgNegentropy : NonCopyable {
         std::string negPayload;
         bool highWot = false;
         uint64_t maxSyncEvents = 0;
+        std::string fairKey;
+        uint8_t fairPriority = 1;
     };
 
     struct NegMsg {
         uint64_t connId;
         SubId subId;
         std::string negPayload;
+        std::string fairKey;
+        uint8_t fairPriority = 1;
     };
 
     struct NegClose {
         uint64_t connId;
         SubId subId;
         std::string error{};
+        std::string fairKey;
+        uint8_t fairPriority = 1;
     };
 
     struct CloseConn {
         uint64_t connId;
+        std::string fairKey;
+        uint8_t fairPriority = 1;
     };
 
     struct Expire {
     };
 
-    using Var = std::variant<NegOpen, NegMsg, NegClose, CloseConn, Expire>;
+    struct Disable {
+    };
+
+    using Var = std::variant<NegOpen, NegMsg, NegClose, CloseConn, Expire, Disable>;
     Var msg;
     MsgNegentropy(Var &&msg_) : msg(std::move(msg_)) {}
 };
@@ -262,6 +296,8 @@ struct RelayServer {
     uS::Async *hubTrigger = nullptr;
     EphemeralStore ephemeralStore;
     WotReader wotReader;
+    WriterAdmission writerAdmission;
+    ConnLimiter connLimiter;
 
     // Thread Pools
 
@@ -281,10 +317,10 @@ struct RelayServer {
     void runIngester(ThreadPool<MsgIngester>::Thread &thr);
     void ingesterProcessEvent(lmdb::txn &txn, uint64_t connId, flat_hash_map<uint64_t, AuthStatus*> &connIdToAuthStatus, std::string ipAddr, secp256k1_context *secpCtx, const tao::json::value &origJson, std::vector<MsgWriter> &output);
     void ingesterProcessEvent(lmdb::txn &txn, RelayServerCtx &rsctx, uint64_t connId, std::string ipAddr, const tao::json::value &origJson, std::vector<MsgWriter> &output);
-    void ingesterProcessReq(lmdb::txn &txn, RelayServerCtx &rsctx, uint64_t connId, const tao::json::value &arr, bool countOnly, std::string &outSubIdStr);
-    void ingesterProcessClose(lmdb::txn &txn, uint64_t connId, const tao::json::value &arr);
+    void ingesterProcessReq(lmdb::txn &txn, RelayServerCtx &rsctx, uint64_t connId, const tao::json::value &arr, bool countOnly, std::string &outSubIdStr, std::string fairKey, uint8_t fairPriority);
+    void ingesterProcessClose(lmdb::txn &txn, uint64_t connId, const tao::json::value &arr, std::string fairKey, uint8_t fairPriority);
     void ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, const tao::json::value &eventJson);
-    void ingesterProcessNegentropy(lmdb::txn &txn, uint64_t connId, const tao::json::value &origJson, bool highWot);
+    void ingesterProcessNegentropy(lmdb::txn &txn, uint64_t connId, const tao::json::value &origJson, bool highWot, std::string fairKey, uint8_t fairPriority);
 
     void runWriter(ThreadPool<MsgWriter>::Thread &thr);
 
@@ -364,6 +400,11 @@ struct RelayServer {
         PROM_INC_RELAY_MSG("OK");
         auto reply = tao::json::value::array({ "OK", eventIdHex, written, message });
         tpWebsocket.dispatch(0, MsgWebsocket{MsgWebsocket::Send{connId, std::move(tao::json::to_string(reply))}});
+        hubTrigger->send();
+    }
+
+    void closeConn(uint64_t connId, std::string reason) {
+        tpWebsocket.dispatch(0, MsgWebsocket{MsgWebsocket::Close{connId, std::move(reason)}});
         hubTrigger->send();
     }
 

@@ -328,6 +328,7 @@ struct DBQuery : NonCopyable {
     std::unique_ptr<DBScan> scanner;
     size_t filterGroupIndex = 0;
     bool dead = false; // external flag
+    bool fairLight = false;
     flat_hash_set<uint64_t> sentEventsFull;
     flat_hash_set<uint64_t> sentEventsCurr;
     flat_hash_set<EventIdKey, EventIdKeyHash> sentEventIdsFull;

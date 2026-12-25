@@ -76,9 +76,7 @@ void RelayServer::runCron() {
 
     // Wake negentropy threads so abandoned sessions are expired even when idle.
     cron.repeat(5 * 1'000'000UL, [&]{
-        if (cfg().relay__negentropy__enabled) {
-            tpNegentropy.dispatchToAll([]{ return MsgNegentropy{MsgNegentropy::Expire{}}; });
-        }
+        tpNegentropy.dispatchToAll([]{ return MsgNegentropy{MsgNegentropy::Expire{}}; });
     });
 
     cron.run();

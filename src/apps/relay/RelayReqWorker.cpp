@@ -70,31 +70,32 @@ void RelayServer::runReqWorker(ThreadPool<MsgReqWorker>::Thread &thr) {
         }
     };
 
-    auto removeSub = [&](uint64_t connId, const SubId &subId, std::string error) {
+    auto removeSub = [&](uint64_t connId, const SubId &subId, std::string error, std::string fairKey, uint8_t fairPriority) {
         queries.removeSub(connId, subId);
-        tpReqMonitor.dispatch(connId, MsgReqMonitor{MsgReqMonitor::RemoveSub{connId, subId, std::move(error)}});
+        tpReqMonitor.dispatch(connId, MsgReqMonitor{MsgReqMonitor::RemoveSub{connId, subId, std::move(error), std::move(fairKey), fairPriority}});
     };
 
     while(1) {
-        auto newMsgs = queries.running.empty() ? thr.inbox.pop_all() : thr.inbox.pop_all_no_wait();
+        auto newMsgs = queries.empty() ? thr.inbox.pop_all() : thr.inbox.pop_all_no_wait();
 
         auto txn = env.txn_ro();
 
         for (auto &newMsg : newMsgs) {
             if (auto msg = std::get_if<MsgReqWorker::NewSub>(&newMsg.msg)) {
                 auto connId = msg->sub.connId;
-
                 auto subId = msg->sub.subId;
+                auto fairKey = msg->sub.fairKey;
+                auto fairPriority = msg->sub.fairPriority;
                 if (!queries.addSub(txn, std::move(msg->sub))) {
-                    removeSub(connId, subId, std::move(queries.addSubError));
+                    removeSub(connId, subId, std::move(queries.addSubError), std::move(fairKey), fairPriority);
                 }
 
                 queries.process(txn);
             } else if (auto msg = std::get_if<MsgReqWorker::RemoveSub>(&newMsg.msg)) {
-                removeSub(msg->connId, msg->subId, std::move(msg->error));
+                removeSub(msg->connId, msg->subId, std::move(msg->error), std::move(msg->fairKey), msg->fairPriority);
             } else if (auto msg = std::get_if<MsgReqWorker::CloseConn>(&newMsg.msg)) {
                 queries.closeConn(msg->connId);
-                tpReqMonitor.dispatch(msg->connId, MsgReqMonitor{MsgReqMonitor::CloseConn{msg->connId}});
+                tpReqMonitor.dispatch(msg->connId, MsgReqMonitor{MsgReqMonitor::CloseConn{msg->connId, std::move(msg->fairKey), msg->fairPriority}});
             }
         }
 

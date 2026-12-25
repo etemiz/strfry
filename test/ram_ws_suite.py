@@ -1893,7 +1893,7 @@ class RamWebSocketSuite:
         self.prepare_race_relay()
         h.restart(max_count=20, query_timeslice=1, max_filter_limit=5000,
                   max_query_captured=10, max_total_captured=5, max_req_filter_size=1100,
-                  db_scan_perf=True, req_workers=2)
+                  db_scan_perf=True, req_workers=3)
         first = h.factory.event("t19-global", 20001, int(time.time()), "t19-global", content="global A")
         second = h.factory.event("t19-global", 20001, int(time.time()) + 1, "t19-global", content="global B")
         with h.ws("t19-global-publisher") as publisher:
@@ -1901,7 +1901,8 @@ class RamWebSocketSuite:
             h.publish(publisher, second)
         race_filter_pair = self.race_filters(first, second)
         # Long non-matching tag scans keep both RAM pins alive across the
-        # overflow REQ without relying on client receive timing.
+        # overflow REQ. Three workers let the overflow request run while the
+        # two scans are active instead of waiting behind one until it finishes.
         scan_only_filter = dict(race_filter_pair[0], kinds=[2])
         slow_filters = [dict(scan_only_filter) for _ in range(1000)] + [race_filter_pair[1]]
         q1 = h.ws("t19-global-slow1")

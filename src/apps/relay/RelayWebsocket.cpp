@@ -1,5 +1,7 @@
 #include "RelayServer.h"
 
+#include "FairKey.h"
+#include "FairKeyQueue.h"
 #include "StrfryTemplates.h"
 #include "app_git_version.h"
 #include "Favicon.h"
@@ -157,6 +159,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         uint64_t connId;
         uint64_t connectedTimestamp;
         std::string ipAddr;
+        std::string fairKey;
         uint64_t lastShedNoticeUs = 0;
         bool sawNostrMsg = false;
         std::shared_ptr<ConnHighWotState> highWotState = std::make_shared<ConnHighWotState>();
@@ -193,67 +196,99 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     constexpr size_t kMaxConnPendingBytesHighWot = 128 * 1024 * 1024;
     constexpr size_t kMaxConnSocketQueuedBytes = 32 * 1024 * 1024;
     constexpr size_t kMaxConnSocketQueuedBytesHighWot = 128 * 1024 * 1024;
+    constexpr size_t kMaxFanoutFramesPerTurn = 64;
 
-    std::deque<MsgWebsocket> pendingOutbox;
+    struct FanoutPayload {
+        std::string evJson;
+    };
+
+    struct OutboxEntry {
+        enum class Kind { Send, SendBinary, EventList, Fanout, Shutdown };
+        struct SendData { std::string payload; };
+        struct BinaryData { std::string payload; };
+        struct EventListData {
+            std::vector<std::string> payloads;
+            bool compress = false;
+        };
+        struct FanoutData {
+            std::shared_ptr<FanoutPayload> payload;
+            std::vector<ConnIdSubId> recipients;
+            size_t next = 0;
+        };
+        struct ShutdownData {};
+
+        Kind kind = Kind::Send;
+        uint64_t connId = 0;
+        size_t bytes = 0;
+        uint64_t order = 0;
+        bool fanout = false;
+        std::string fairKey;
+        uint8_t fairPriority = 1;
+        std::variant<SendData, BinaryData, EventListData, FanoutData, ShutdownData> data;
+    };
+
     size_t pendingBytes = 0;
     flat_hash_map<uint64_t, size_t> pendingConnBytes;
     bool disconnectedPending = false;
     std::vector<std::pair<uint64_t, std::string>> connsToClose;
     uint64_t droppedFanoutSinceLog = 0;
     uint64_t lastDropLogUs = 0;
+    uint64_t outboxOrder = 0;
+    FairKeyQueue<OutboxEntry> outbox;
 
-    auto msgMemoryBytes = [](const MsgWebsocket &m) -> size_t {
-        if (auto *msg = std::get_if<MsgWebsocket::Send>(&m.msg)) return sizeof(MsgWebsocket) + msg->payload.size();
-        if (auto *msg = std::get_if<MsgWebsocket::SendBinary>(&m.msg)) return sizeof(MsgWebsocket) + msg->payload.size();
-        if (auto *msg = std::get_if<MsgWebsocket::SendEventToBatch>(&m.msg)) {
-            return sizeof(MsgWebsocket) + msg->evJson.size() + msg->list.size() * sizeof(ConnIdSubId);
+    auto accountEntryRemoved = [&](const OutboxEntry &entry) {
+        if (pendingBytes >= entry.bytes) pendingBytes -= entry.bytes;
+        else pendingBytes = 0;
+        if (entry.connId) {
+            auto it = pendingConnBytes.find(entry.connId);
+            if (it != pendingConnBytes.end()) {
+                if (it->second <= entry.bytes) pendingConnBytes.erase(it);
+                else it->second -= entry.bytes;
+            }
         }
-        if (auto *msg = std::get_if<MsgWebsocket::SendEventList>(&m.msg)) {
-            size_t bytes = sizeof(MsgWebsocket) + msg->payloads.size() * sizeof(std::string);
-            for (const auto &payload : msg->payloads) bytes += payload.size();
-            return bytes;
-        }
-        return sizeof(MsgWebsocket);
     };
 
-    auto msgConnId = [](const MsgWebsocket &m) -> uint64_t {
-        if (auto *msg = std::get_if<MsgWebsocket::Send>(&m.msg)) return msg->connId;
-        if (auto *msg = std::get_if<MsgWebsocket::SendBinary>(&m.msg)) return msg->connId;
-        if (auto *msg = std::get_if<MsgWebsocket::SendEventList>(&m.msg)) return msg->connId;
-        return 0;
+    auto priorityForConnection = [&](const Connection &c) -> uint8_t {
+        return fairPriorityFor(c.ipAddr, c.highWotState->isHighWot());
     };
 
     // Batch ordinary disconnects into one sweep. Overflow evictions need
     // space immediately and can also reclaim any disconnected entries.
     auto sweepPending = [&]() {
         if (!disconnectedPending) return;
-        std::deque<MsgWebsocket> kept;
-        for (auto &m : pendingOutbox) {
-            const auto id = msgConnId(m);
-            if (id && !pendingConnBytes.contains(id)) pendingBytes -= msgMemoryBytes(m);
-            else kept.push_back(std::move(m));
-        }
-        pendingOutbox.swap(kept);
+        outbox.removeWhere(
+            [&](const OutboxEntry &entry) {
+                return entry.connId && connIdToConnection.find(entry.connId) == connIdToConnection.end();
+            },
+            [&](const OutboxEntry &entry) {
+                if (pendingBytes >= entry.bytes) pendingBytes -= entry.bytes;
+                else pendingBytes = 0;
+                if (entry.connId) {
+                    auto it = pendingConnBytes.find(entry.connId);
+                    if (it != pendingConnBytes.end()) {
+                        if (it->second <= entry.bytes) pendingConnBytes.erase(it);
+                        else it->second -= entry.bytes;
+                    }
+                }
+            });
         disconnectedPending = false;
     };
 
     auto dropConnPending = [&](uint64_t connId) {
-        if (!pendingConnBytes.erase(connId)) return;
-        disconnectedPending = true;
-        sweepPending();
-    };
-
-    auto accountPop = [&](const MsgWebsocket &m) {
-        const size_t bytes = msgMemoryBytes(m);
-        pendingBytes -= bytes;
-        const uint64_t connId = msgConnId(m);
-        if (connId) {
-            auto it = pendingConnBytes.find(connId);
-            if (it != pendingConnBytes.end()) {
-                if (it->second <= bytes) pendingConnBytes.erase(it);
-                else it->second -= bytes;
-            }
-        }
+        outbox.removeWhere(
+            [&](const OutboxEntry &entry) { return entry.connId == connId; },
+            [&](const OutboxEntry &entry) {
+                if (pendingBytes >= entry.bytes) pendingBytes -= entry.bytes;
+                else pendingBytes = 0;
+                if (entry.connId) {
+                    auto it = pendingConnBytes.find(entry.connId);
+                    if (it != pendingConnBytes.end()) {
+                        if (it->second <= entry.bytes) pendingConnBytes.erase(it);
+                        else it->second -= entry.bytes;
+                    }
+                }
+            });
+        pendingConnBytes.erase(connId);
     };
 
     auto scheduleConnClose = [&](uint64_t connId, std::string reason) {
@@ -279,17 +314,13 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     };
 
     auto dropOldestFanout = [&]() -> bool {
-        bool dropped = false;
-        std::deque<MsgWebsocket> kept;
-        for (auto &m : pendingOutbox) {
-            if (!dropped && std::get_if<MsgWebsocket::SendEventToBatch>(&m.msg)) {
-                pendingBytes -= msgMemoryBytes(m);
-                dropped = true;
-            } else {
-                kept.push_back(std::move(m));
-            }
-        }
-        pendingOutbox.swap(kept);
+        const bool dropped = outbox.removeOldestWhere(
+            [](const OutboxEntry &entry) { return entry.fanout; },
+            [](const OutboxEntry &entry) { return entry.order; },
+            [&](const OutboxEntry &entry) {
+                if (pendingBytes >= entry.bytes) pendingBytes -= entry.bytes;
+                else pendingBytes = 0;
+            });
         if (dropped) droppedFanoutSinceLog++;
         return dropped;
     };
@@ -306,6 +337,153 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         return true;
     };
 
+    auto enqueueFanout = [&](MsgWebsocket::SendEventToBatch &&batch) {
+        struct Group {
+            uint8_t priority = 1;
+            std::vector<ConnIdSubId> recipients;
+        };
+        flat_hash_map<std::string, Group> groups;
+
+        for (const auto &item : batch.list) {
+            auto cit = connIdToConnection.find(item.connId);
+            if (cit == connIdToConnection.end() || cit->second->closing) continue;
+            const uint8_t priority = priorityForConnection(*cit->second);
+            auto &group = groups[cit->second->fairKey];
+            if (group.recipients.empty()) group.priority = priority;
+            else if (priority > group.priority) group.priority = priority;
+            group.recipients.push_back(item);
+        }
+        if (groups.empty()) return;
+
+        const uint64_t payloadBytes = sizeof(FanoutPayload) + batch.evJson.capacity();
+        size_t totalBytes = payloadBytes;
+        for (const auto &[key, group] : groups) {
+            totalBytes += sizeof(OutboxEntry) + sizeof(OutboxEntry::FanoutData) +
+                group.recipients.capacity() * sizeof(ConnIdSubId) + key.capacity();
+        }
+        const size_t sliceCount = groups.size();
+
+        while (pendingBytes + totalBytes > kMaxPendingBytes || outbox.size() + sliceCount > kMaxPendingMsgs) {
+            if (evictLargestPendingConn()) continue;
+            if (dropOldestFanout()) continue;
+            break;
+        }
+        if (pendingBytes + totalBytes > kMaxPendingBytes || outbox.size() + sliceCount > kMaxPendingMsgs) {
+            droppedFanoutSinceLog++;
+            return;
+        }
+
+        auto *rawPayload = new FanoutPayload{std::move(batch.evJson)};
+        std::shared_ptr<FanoutPayload> payload(rawPayload, [&pendingBytes, payloadBytes](FanoutPayload *p) {
+            if (pendingBytes >= payloadBytes) pendingBytes -= payloadBytes;
+            else pendingBytes = 0;
+            delete p;
+        });
+        pendingBytes += payloadBytes;
+
+        for (auto &[key, group] : groups) {
+            OutboxEntry entry;
+            entry.kind = OutboxEntry::Kind::Fanout;
+            entry.connId = 0;
+            entry.fanout = true;
+            entry.order = ++outboxOrder;
+            entry.fairKey = key;
+            entry.fairPriority = group.priority;
+            OutboxEntry::FanoutData data;
+            data.payload = payload;
+            data.recipients = std::move(group.recipients);
+            data.next = 0;
+            entry.bytes = sizeof(OutboxEntry) + sizeof(OutboxEntry::FanoutData) +
+                data.recipients.capacity() * sizeof(ConnIdSubId) + entry.fairKey.capacity();
+            entry.data = std::move(data);
+            pendingBytes += entry.bytes;
+            outbox.enqueue(std::move(entry), key, group.priority);
+        }
+    };
+
+    auto enqueueSingle = [&](MsgWebsocket &&msg) {
+        if (auto *shutdown = std::get_if<MsgWebsocket::GracefulShutdown>(&msg.msg)) {
+            (void)shutdown;
+            OutboxEntry entry;
+            entry.kind = OutboxEntry::Kind::Shutdown;
+            entry.connId = 0;
+            entry.fairKey = "global";
+            entry.fairPriority = 3;
+            entry.bytes = sizeof(OutboxEntry) + sizeof(OutboxEntry::ShutdownData) + entry.fairKey.capacity();
+            entry.order = ++outboxOrder;
+            entry.data = OutboxEntry::ShutdownData{};
+            pendingBytes += entry.bytes;
+            outbox.enqueue(std::move(entry), "global", 3);
+            return;
+        }
+
+        uint64_t connId = 0;
+        if (auto *m = std::get_if<MsgWebsocket::Send>(&msg.msg)) connId = m->connId;
+        else if (auto *m = std::get_if<MsgWebsocket::SendBinary>(&msg.msg)) connId = m->connId;
+        else if (auto *m = std::get_if<MsgWebsocket::SendEventList>(&msg.msg)) connId = m->connId;
+        else return;
+
+        auto cit = connIdToConnection.find(connId);
+        if (cit == connIdToConnection.end() || cit->second->closing) return;
+        auto *conn = cit->second;
+
+        OutboxEntry entry;
+        entry.connId = connId;
+        entry.fairKey = conn->fairKey;
+        entry.fairPriority = priorityForConnection(*conn);
+        entry.order = ++outboxOrder;
+
+        if (auto *m = std::get_if<MsgWebsocket::Send>(&msg.msg)) {
+            entry.kind = OutboxEntry::Kind::Send;
+            const size_t payloadSize = m->payload.size();
+            entry.bytes = sizeof(OutboxEntry) + sizeof(OutboxEntry::SendData) + payloadSize + entry.fairKey.capacity();
+            entry.data = OutboxEntry::SendData{std::move(m->payload)};
+        } else if (auto *m = std::get_if<MsgWebsocket::SendBinary>(&msg.msg)) {
+            entry.kind = OutboxEntry::Kind::SendBinary;
+            const size_t payloadSize = m->payload.size();
+            entry.bytes = sizeof(OutboxEntry) + sizeof(OutboxEntry::BinaryData) + payloadSize + entry.fairKey.capacity();
+            entry.data = OutboxEntry::BinaryData{std::move(m->payload)};
+        } else {
+            auto *list = std::get_if<MsgWebsocket::SendEventList>(&msg.msg);
+            entry.kind = OutboxEntry::Kind::EventList;
+            size_t bytes = sizeof(OutboxEntry) + sizeof(OutboxEntry::EventListData) +
+                list->payloads.size() * sizeof(std::string) + entry.fairKey.capacity();
+            for (const auto &payload : list->payloads) bytes += payload.size();
+            entry.bytes = bytes;
+            entry.data = OutboxEntry::EventListData{std::move(list->payloads), list->compress};
+        }
+
+        const size_t perConnLimit = conn->highWotState->isHighWot()
+            ? kMaxConnPendingBytesHighWot : kMaxConnPendingBytes;
+        size_t curConnBytes = 0;
+        auto pit = pendingConnBytes.find(connId);
+        if (pit != pendingConnBytes.end()) curConnBytes = pit->second;
+        if (curConnBytes + entry.bytes > perConnLimit) {
+            dropConnPending(connId);
+            scheduleConnClose(connId, "outbound queue limit exceeded");
+            return;
+        }
+
+        while (pendingBytes + entry.bytes > kMaxPendingBytes || outbox.size() >= kMaxPendingMsgs) {
+            if (evictLargestPendingConn()) continue;
+            if (dropOldestFanout()) continue;
+            break;
+        }
+        if (pendingBytes + entry.bytes > kMaxPendingBytes || outbox.size() >= kMaxPendingMsgs) {
+            dropConnPending(connId);
+            scheduleConnClose(connId, "outbox overflow");
+            return;
+        }
+
+        cit = connIdToConnection.find(connId);
+        if (cit == connIdToConnection.end() || cit->second->closing) return;
+
+        pendingBytes += entry.bytes;
+        pendingConnBytes[connId] += entry.bytes;
+        const std::string key = entry.fairKey;
+        const uint8_t priority = entry.fairPriority;
+        outbox.enqueue(std::move(entry), key, priority);
+    };
 
     auto supportedNips = []{
         tao::json::value output = tao::json::value::array({ 1, 2, 4, 9, 11, 28, 40, 70 });
@@ -521,6 +699,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         }
 
         if (c->ipAddr.size() == 0) c->ipAddr = ws->getAddressBytes();
+        c->fairKey = fairIsLoopbackIP(c->ipAddr) ? "local:" + c->ipAddr : (c->ipAddr.empty() ? "unknown" : c->ipAddr);
 
         ws->setUserData((void*)c);
         connIdToConnection.emplace(connId, c);
@@ -536,8 +715,21 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         if (!wseventflood::isLoopbackIP(c->ipAddr)) {
             PrometheusMetrics::getInstance().wsConnections.fetch_add(1, std::memory_order_relaxed);
         }
+
+        {
+            const uint64_t ipLimit = (uint64_t)cfg().relay__maxConnsPerIP;
+            auto lim = connLimiter.add(connId, ConnLimiter::ipKey(c->ipAddr), ipLimit);
+            if (!lim.allowed) {
+                PrometheusMetrics::getInstance().connLimitIPRejects.fetch_add(1, std::memory_order_relaxed);
+                LI << "[" << connId << "] Conn limit per-IP: ip=" << renderIP(c->ipAddr) << " count=" << lim.count;
+                scheduleConnClose(connId, "too many connections from this IP");
+                flushConnCloses();
+                return;
+            }
+        }
+
         if (cfg().relay__auth__enabled && cfg().relay__auth__serviceUrl.size() > 0) {
-            tpIngester.dispatch(connId, MsgIngester{MsgIngester::NewConn{connId, c->highWotState}});
+            tpIngester.dispatch(connId, MsgIngester{MsgIngester::NewConn{connId, c->highWotState, c->fairKey, fairPriorityFor(c->ipAddr, false)}});
         }
 
         if (cfg().relay__enableTcpKeepalive) {
@@ -551,6 +743,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
     hubGroup->onDisconnection([&](uWS::WebSocket<uWS::SERVER> *ws, int code, char *message, size_t length) {
         auto *c = (Connection*)ws->getUserData();
         uint64_t connId = c->connId;
+        connLimiter.remove(connId);
 
         auto upComp = renderPercent(1.0 - (double)c->stats.bytesUpCompressed / c->stats.bytesUp);
         auto downComp = renderPercent(1.0 - (double)c->stats.bytesDownCompressed / c->stats.bytesDown);
@@ -561,7 +754,8 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
            << " DN: " << renderSize(c->stats.bytesDown) << " (" << downComp << " compressed)"
         ;
 
-        tpIngester.dispatch(connId, MsgIngester{MsgIngester::CloseConn{connId}});
+        c->highWotState->closed.store(true, std::memory_order_release);
+        tpIngester.dispatch(connId, MsgIngester{MsgIngester::CloseConn{connId, c->fairKey, priorityForConnection(*c)}});
 
         if (pendingConnBytes.erase(connId)) disconnectedPending = true;
         connIdToConnection.erase(connId);
@@ -579,6 +773,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
 
     hubGroup->onMessage2([&](uWS::WebSocket<uWS::SERVER> *ws, char *message, size_t length, uWS::OpCode opCode, size_t compressedSize) {
         auto &c = *(Connection*)ws->getUserData();
+        if (c.closing) return;
 
         c.stats.bytesDown += length;
         c.stats.bytesDownCompressed += compressedSize;
@@ -618,7 +813,9 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             }
         }
 
-        tpIngester.dispatch(c.connId, MsgIngester{MsgIngester::ClientMessage{c.connId, c.ipAddr, std::string(message, length)}});
+        {
+            tpIngester.dispatch(c.connId, MsgIngester{MsgIngester::ClientMessage{c.connId, c.ipAddr, std::string(message, length), c.highWotState, c.fairKey, priorityForConnection(c)}});
+        }
     });
 
 
@@ -627,53 +824,13 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
         {
             auto newMsgs = thr.inbox.pop_all_no_wait();
             for (auto &newMsg : newMsgs) {
-                const uint64_t connId = msgConnId(newMsg);
-                const bool isFanout = std::get_if<MsgWebsocket::SendEventToBatch>(&newMsg.msg) != nullptr;
-                const bool isGraceful = std::get_if<MsgWebsocket::GracefulShutdown>(&newMsg.msg) != nullptr;
-                const size_t msgBytes = msgMemoryBytes(newMsg);
-
-                if (connId) {
-                    auto cit = connIdToConnection.find(connId);
-                    if (cit == connIdToConnection.end() || cit->second->closing) continue;
-                    const size_t perConnLimit = cit->second->highWotState->isHighWot()
-                        ? kMaxConnPendingBytesHighWot : kMaxConnPendingBytes;
-                    size_t curConnBytes = 0;
-                    auto pit = pendingConnBytes.find(connId);
-                    if (pit != pendingConnBytes.end()) curConnBytes = pit->second;
-                    if (curConnBytes + msgBytes > perConnLimit) {
-                        dropConnPending(connId);
-                        scheduleConnClose(connId, "outbound queue limit exceeded");
-                        continue;
-                    }
+                if (auto *batch = std::get_if<MsgWebsocket::SendEventToBatch>(&newMsg.msg)) {
+                    enqueueFanout(std::move(*batch));
+                } else if (auto *cl = std::get_if<MsgWebsocket::Close>(&newMsg.msg)) {
+                    scheduleConnClose(cl->connId, std::move(cl->reason));
+                } else {
+                    enqueueSingle(std::move(newMsg));
                 }
-
-                if (!isGraceful) {
-                    while (pendingBytes + msgBytes > kMaxPendingBytes || pendingOutbox.size() >= kMaxPendingMsgs) {
-                        if (evictLargestPendingConn()) continue;
-                        if (isFanout && dropOldestFanout()) continue;
-                        break;
-                    }
-                    if (pendingBytes + msgBytes > kMaxPendingBytes || pendingOutbox.size() >= kMaxPendingMsgs) {
-                        if (isFanout) {
-                            droppedFanoutSinceLog++;
-                            continue;
-                        }
-                        if (connId) {
-                            dropConnPending(connId);
-                            scheduleConnClose(connId, "outbox overflow");
-                            continue;
-                        }
-                    }
-                }
-
-                if (connId) {
-                    auto cit = connIdToConnection.find(connId);
-                    if (cit == connIdToConnection.end() || cit->second->closing) continue;
-                }
-
-                pendingBytes += msgBytes;
-                if (connId) pendingConnBytes[connId] += msgBytes;
-                pendingOutbox.push_back(std::move(newMsg));
             }
         }
         flushConnCloses();
@@ -682,7 +839,7 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
             const uint64_t now = hoytech::curr_time_us();
             if (lastDropLogUs == 0 || now - lastDropLogUs >= 10'000'000) {
                 LW << "Websocket outbox overflow: droppedFanout=" << droppedFanoutSinceLog
-                   << " pendingMsgs=" << pendingOutbox.size()
+                   << " pendingMsgs=" << outbox.size()
                    << " pendingBytes=" << pendingBytes;
                 droppedFanoutSinceLog = 0;
                 lastDropLogUs = now;
@@ -713,45 +870,93 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
 
         size_t processedMsgs = 0;
         size_t processedFrames = 0;
-        while (!pendingOutbox.empty() && processedMsgs < kMaxMsgsPerTick && processedFrames < kMaxFramesPerTick) {
-            auto &newMsg = pendingOutbox.front();
+        while (!outbox.empty() && processedMsgs < kMaxMsgsPerTick && processedFrames < kMaxFramesPerTick) {
+            auto nextEntry = outbox.popNext();
+            if (!nextEntry) break;
+            OutboxEntry entry = std::move(*nextEntry);
 
-            if (auto msg = std::get_if<MsgWebsocket::Send>(&newMsg.msg)) {
-                doSend(msg->connId, msg->payload, uWS::OpCode::TEXT, true);
+            auto requeueFront = [&]() {
+                std::string key = entry.fairKey;
+                const uint8_t priority = entry.fairPriority;
+                outbox.pushFront(std::move(entry), key, priority);
+            };
+
+            if (entry.kind == OutboxEntry::Kind::Fanout) {
+                auto &d = std::get<OutboxEntry::FanoutData>(entry.data);
+                const size_t remaining = d.recipients.size() - d.next;
+                size_t budget = std::min(remaining, kMaxFanoutFramesPerTurn);
+                budget = std::min(budget, kMaxFramesPerTick - processedFrames);
+                if (budget == 0) {
+                    requeueFront();
+                    break;
+                }
+
+                tempBuf.reserve(13 + MAX_SUBID_SIZE + d.payload->evJson.size());
+                tempBuf.resize(10 + MAX_SUBID_SIZE);
+                tempBuf += "\",";
+                tempBuf += d.payload->evJson;
+                tempBuf += "]";
+
+                size_t sent = 0;
+                for (size_t i = 0; i < budget && d.next < d.recipients.size(); ++i) {
+                    auto &item = d.recipients[d.next];
+                    auto subIdSv = item.subId.sv();
+                    auto *ptr = tempBuf.data() + MAX_SUBID_SIZE - subIdSv.size();
+                    memcpy(ptr, "[\"EVENT\",\"", 10);
+                    memcpy(ptr + 10, subIdSv.data(), subIdSv.size());
+                    doSend(item.connId, std::string_view(ptr, 13 + subIdSv.size() + d.payload->evJson.size()), uWS::OpCode::TEXT, compressFanoutEvents);
+                    d.next++;
+                    processedFrames++;
+                    sent++;
+                }
+                if (sent) PrometheusMetrics::getInstance().nostrRelayMessages.inc("EVENT", sent);
+
+                if (d.next < d.recipients.size()) {
+                    requeueFront();
+                } else {
+                    accountEntryRemoved(entry);
+                    processedMsgs++;
+                }
+            } else if (entry.kind == OutboxEntry::Kind::Send) {
+                auto &d = std::get<OutboxEntry::SendData>(entry.data);
+                doSend(entry.connId, d.payload, uWS::OpCode::TEXT, true);
+                accountEntryRemoved(entry);
                 processedMsgs++;
                 processedFrames++;
-                accountPop(newMsg);
-                pendingOutbox.pop_front();
-            } else if (auto msg = std::get_if<MsgWebsocket::SendBinary>(&newMsg.msg)) {
-                doSend(msg->connId, msg->payload, uWS::OpCode::BINARY, true);
+            } else if (entry.kind == OutboxEntry::Kind::SendBinary) {
+                auto &d = std::get<OutboxEntry::BinaryData>(entry.data);
+                doSend(entry.connId, d.payload, uWS::OpCode::BINARY, true);
+                accountEntryRemoved(entry);
                 processedMsgs++;
                 processedFrames++;
-                accountPop(newMsg);
-                pendingOutbox.pop_front();
-            } else if (auto msg = std::get_if<MsgWebsocket::SendEventList>(&newMsg.msg)) {
-                const size_t frameCount = msg->payloads.size();
-                if (processedFrames > 0 && processedFrames + frameCount > kMaxFramesPerTick) break;
+            } else if (entry.kind == OutboxEntry::Kind::EventList) {
+                auto &d = std::get<OutboxEntry::EventListData>(entry.data);
+                const size_t frameCount = d.payloads.size();
+                if (processedFrames > 0 && processedFrames + frameCount > kMaxFramesPerTick) {
+                    requeueFront();
+                    break;
+                }
 
                 if (frameCount) {
                     PrometheusMetrics::getInstance().nostrRelayMessages.inc("EVENT", frameCount);
 
-                    auto it = connIdToConnection.find(msg->connId);
+                    auto it = connIdToConnection.find(entry.connId);
                     if (it != connIdToConnection.end() && !it->second->closing) {
                         auto &c = *it->second;
 
-                        if (msg->compress) {
-                            for (const auto &payload : msg->payloads) {
+                        if (d.compress) {
+                            for (const auto &payload : d.payloads) {
                                 if (c.closing) break;
-                                doSend(msg->connId, payload, uWS::OpCode::TEXT, true);
+                                doSend(entry.connId, payload, uWS::OpCode::TEXT, true);
                             }
                         } else {
                             size_t totalBytes = 0;
-                            for (const auto &payload : msg->payloads) totalBytes += payload.size();
+                            for (const auto &payload : d.payloads) totalBytes += payload.size();
 
                             c.socketQueuedBytes += totalBytes;
                             std::vector<int> excluded;
                             auto *prepared = uWS::WebSocket<uWS::SERVER>::prepareMessageBatch(
-                                msg->payloads, excluded, uWS::OpCode::TEXT, false, connSendAccountingCb);
+                                d.payloads, excluded, uWS::OpCode::TEXT, false, connSendAccountingCb);
                             c.websocket->sendPrepared(prepared, (void*)(uintptr_t)totalBytes);
                             uWS::WebSocket<uWS::SERVER>::finalizeMessage(prepared);
 
@@ -761,62 +966,28 @@ void RelayServer::runWebsocket(ThreadPool<MsgWebsocket>::Thread &thr) {
                             const size_t socketLimit = c.highWotState->isHighWot()
                                 ? kMaxConnSocketQueuedBytesHighWot : kMaxConnSocketQueuedBytes;
                             if (c.socketQueuedBytes > socketLimit) {
-                                scheduleConnClose(msg->connId, "client too slow reading");
+                                scheduleConnClose(entry.connId, "client too slow reading");
                             }
                         }
                     }
                 }
 
+                accountEntryRemoved(entry);
                 processedMsgs++;
                 processedFrames += frameCount;
-                accountPop(newMsg);
-                pendingOutbox.pop_front();
-            } else if (auto msg = std::get_if<MsgWebsocket::SendEventToBatch>(&newMsg.msg)) {
-                if (msg->next < msg->list.size()) {
-                    tempBuf.reserve(13 + MAX_SUBID_SIZE + msg->evJson.size());
-                    tempBuf.resize(10 + MAX_SUBID_SIZE);
-                    tempBuf += "\",";
-                    tempBuf += msg->evJson;
-                    tempBuf += "]";
-
-                    size_t sent = 0;
-                    while (msg->next < msg->list.size() && processedFrames < kMaxFramesPerTick) {
-                        auto &item = msg->list[msg->next];
-                        auto subIdSv = item.subId.sv();
-                        auto *p = tempBuf.data() + MAX_SUBID_SIZE - subIdSv.size();
-                        memcpy(p, "[\"EVENT\",\"", 10);
-                        memcpy(p + 10, subIdSv.data(), subIdSv.size());
-                        doSend(item.connId, std::string_view(p, 13 + subIdSv.size() + msg->evJson.size()), uWS::OpCode::TEXT, compressFanoutEvents);
-                        msg->next++;
-                        processedFrames++;
-                        sent++;
-                    }
-                    if (sent) PrometheusMetrics::getInstance().nostrRelayMessages.inc("EVENT", sent);
-                }
-
-                if (msg->next >= msg->list.size()) {
-                    processedMsgs++;
-                    pendingBytes -= msgMemoryBytes(newMsg);
-                    pendingOutbox.pop_front();
-                }
-            } else if (std::get_if<MsgWebsocket::GracefulShutdown>(&newMsg.msg)) {
+            } else if (entry.kind == OutboxEntry::Kind::Shutdown) {
                 LW << "Initiating graceful shutdown: " << connIdToConnection.size() << " connections remaining";
                 gracefulShutdown = true;
                 hubGroup->stopListening();
+                accountEntryRemoved(entry);
                 processedMsgs++;
                 processedFrames++;
-                accountPop(newMsg);
-                pendingOutbox.pop_front();
-            } else {
-                processedMsgs++;
-                accountPop(newMsg);
-                pendingOutbox.pop_front();
             }
         }
 
         flushConnCloses();
 
-        if (!pendingOutbox.empty()) {
+        if (!outbox.empty()) {
             hubTrigger->send();
         }
     };

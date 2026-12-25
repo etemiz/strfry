@@ -1,4 +1,6 @@
 #include "RelayServer.h"
+#include "FairKey.h"
+#include "FairKeyQueue.h"
 #include "jsonParseUtils.h"
 #include <chrono>
 #include <cstring>
@@ -7,6 +9,9 @@
 #include <optional>
 #include <string_view>
 #include <unordered_map>
+
+template <typename Consumer>
+using BoundedNesting = tao::json::events::limit_nesting_depth<Consumer, 64>;
 
 static std::string_view trimRelayUrl(std::string_view v) {
     while (!v.empty() && v.back() == '/') v.remove_suffix(1);
@@ -229,7 +234,14 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
         return check;
     };
 
-    auto rejectReq = [&](uint64_t connId, const std::string &subIdStr, std::string error) {
+    auto identityFor = [&](uint64_t connId, const std::string &ipAddr) {
+        bool highWot = false;
+        auto authIt = rsctx.connIdToAuthStatus.find(connId);
+        if (authIt != rsctx.connIdToAuthStatus.end() && authIt->second.highWot) highWot = true;
+        return fairIdentityFor(ipAddr, highWot);
+    };
+
+    auto rejectReq = [&](uint64_t connId, const std::string &subIdStr, std::string error, std::string fairKey, uint8_t fairPriority) {
         std::optional<SubId> subId;
         try {
             subId.emplace(subIdStr);
@@ -238,34 +250,72 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
             sendClosedError(connId, subIdStr, std::move(error));
             return;
         }
-        tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::RemoveSub{connId, *subId, std::move(error)}});
+        tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::RemoveSub{connId, *subId, std::move(error), std::move(fairKey), fairPriority}});
     };
 
+    FairKeyQueue<MsgIngester> fairQueue;
+    std::vector<MsgWriter> writerMsgs;
+
+    // Dispatch accepted events to the writer incrementally. A huge flood batch
+    // can take tens of seconds to parse; dispatching only after the whole batch
+    // starves the writer and makes fresh client EVENTs wait behind it.
+    auto lastWriterDispatch = std::chrono::steady_clock::now();
+    auto flushWriterMsgs = [&]() {
+        if (writerMsgs.empty()) return;
+        tpWriter.dispatchMulti(0, writerMsgs);
+        writerMsgs.clear();
+        lastWriterDispatch = std::chrono::steady_clock::now();
+    };
+
+    constexpr size_t kIngesterBatchSize = 64;
+
     while(1) {
-        auto newMsgs = thr.inbox.pop_all();
+        {
+            auto drained = fairQueue.empty() ? thr.inbox.pop_all() : thr.inbox.pop_all_no_wait();
+            for (auto &m : drained) {
+                std::string key;
+                uint8_t priority = 1;
+                uint64_t connId = 0;
+                if (auto *c = std::get_if<MsgIngester::ClientMessage>(&m.msg)) {
+                    connId = c->connId;
+                    key = c->fairKey;
+                    priority = c->fairPriority;
+                    if (key.empty()) key = c->ipAddr.empty() ? "unknown" : c->ipAddr;
+                } else if (auto *n = std::get_if<MsgIngester::NewConn>(&m.msg)) {
+                    connId = n->connId;
+                    key = n->fairKey;
+                    priority = n->fairPriority;
+                } else if (auto *x = std::get_if<MsgIngester::CloseConn>(&m.msg)) {
+                    connId = x->connId;
+                    key = x->fairKey;
+                    priority = x->fairPriority;
+                }
+                if (key.empty()) key = "conn:" + std::to_string(connId);
+                fairQueue.enqueue(std::move(m), std::move(key), priority);
+            }
+        }
 
         auto txn = env.txn_ro();
 
-        std::vector<MsgWriter> writerMsgs;
+        std::vector<MsgIngester> newMsgs;
+        newMsgs.reserve(kIngesterBatchSize);
+        for (size_t i = 0; i < kIngesterBatchSize; ++i) {
+            auto next = fairQueue.popNext();
+            if (!next) break;
+            newMsgs.push_back(std::move(*next));
+        }
 
-        // Dispatch accepted events to the writer incrementally.
-        // pop_all() can return a huge flood batch whose parsing takes tens of
-        // seconds; dispatching only after the loop starves the writer and makes
-        // fresh client EVENTs wait behind the whole batch.
-        auto lastWriterDispatch = std::chrono::steady_clock::now();
-        auto flushWriterMsgs = [&]() {
-            if (writerMsgs.empty()) return;
-            tpWriter.dispatchMulti(0, writerMsgs);
-            writerMsgs.clear();
-            lastWriterDispatch = std::chrono::steady_clock::now();
-        };
+        if (newMsgs.empty()) {
+            txn.abort();
+            continue;
+        }
 
         for (auto &newMsg : newMsgs) {
             if (auto msg = std::get_if<MsgIngester::ClientMessage>(&newMsg.msg)) {
                 try {
                     if (msg->payload.starts_with('[')) {
                         if (hasExcessiveJsonDepth(msg->payload)) throw herr("message nested too deeply");
-                        auto payload = tao::json::from_string(msg->payload);
+                        auto payload = tao::json::from_string<BoundedNesting>(msg->payload);
 
                         if (cfg().relay__logging__dumpInAll) LI << "[" << msg->connId << "] dumpInAll: " << msg->payload; 
 
@@ -334,6 +384,25 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                                     writerMsgs.pop_back();
                                     sendOKResponse(msg->connId, eventflood::idOf(arr[1]), false,
                                                    "rate-limited: server busy, retry later");
+                                    flushWriterMsgs();
+                                    continue;
+                                }
+                            }
+                            if (writerMsgs.size() > writerMsgsBefore) {
+                                auto &add = std::get<MsgWriter::AddEvent>(writerMsgs.back().msg);
+                                add.connState = msg->connState;
+                                // Account allocated event buffers, token key and an allowance for
+                                // queue/map overhead; temporary parsing allocations are separate.
+                                const size_t bytes = sizeof(MsgWriter) + 256 + add.ipAddr.capacity() +
+                                    add.packedStr.capacity() + add.jsonStr.capacity() + 2 * add.fairKey.capacity();
+                                auto admitted = writerAdmission.acquire(add.fairKey, add.fairPriority, bytes, add.reservation);
+                                if (admitted != WriterAdmission::Result::Accepted) {
+                                    writerMsgs.pop_back();
+                                    sendOKResponse(msg->connId, eventflood::idOf(arr[1]), false,
+                                        admitted == WriterAdmission::Result::KeyFull
+                                            ? "rate-limited: too many events, slow down"
+                                            : "rate-limited: server busy, retry later");
+                                    flushWriterMsgs();
                                     continue;
                                 }
                             }
@@ -381,14 +450,17 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                                             LI << "REQ per-IP rate-limit: ip=" << renderIP(msg->ipAddr) << " connId=" << msg->connId << " count=" << rate.count;
                                         }
                                     }
-                                    rejectReq(msg->connId, subIdStr, rate.global ? "rate-limited: server busy, retry later" : "rate-limited: too many requests, slow down");
+                                    rejectReq(msg->connId, subIdStr, rate.global ? "rate-limited: server busy, retry later" : "rate-limited: too many requests, slow down", msg->fairKey, msg->fairPriority);
                                     continue;
                                 }
 
-                                ingesterProcessReq(txn, rsctx, msg->connId, arr, cmd == "COUNT", subIdStr);
+                                {
+                                    auto id = identityFor(msg->connId, msg->ipAddr);
+                                    ingesterProcessReq(txn, rsctx, msg->connId, arr, cmd == "COUNT", subIdStr, std::move(id.key), id.priority);
+                                }
                             } catch (std::exception &e) {
                                 if (subIdStr.size()) {
-                                    rejectReq(msg->connId, subIdStr, std::string("bad req: ") + e.what());
+                                    rejectReq(msg->connId, subIdStr, std::string("bad req: ") + e.what(), msg->fairKey, msg->fairPriority);
                                 } else {
                                     sendNoticeError(msg->connId, std::string("bad req: ") + e.what());
                                 }
@@ -398,7 +470,8 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             if (cfg().relay__logging__dumpInReqs) LI << "[" << msg->connId << "] dumpInReq: " << msg->payload; 
 
                             try {
-                                ingesterProcessClose(txn, msg->connId, arr);
+                                auto id = identityFor(msg->connId, msg->ipAddr);
+                                ingesterProcessClose(txn, msg->connId, arr, std::move(id.key), id.priority);
                             } catch (std::exception &e) {
                                 sendNoticeError(msg->connId, std::string("bad close: ") + e.what());
                             }
@@ -407,7 +480,7 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                             const auto &subIdStr = jsonGetString(arr[1], "NEG subscription id was not a string");
                             const SubId subId(subIdStr);
                             auto rejectNeg = [&](std::string error) {
-                                tpNegentropy.dispatch(msg->connId, MsgNegentropy{MsgNegentropy::NegClose{msg->connId, subId, std::move(error)}});
+                                tpNegentropy.dispatch(msg->connId, MsgNegentropy{MsgNegentropy::NegClose{msg->connId, subId, std::move(error), msg->fairKey, msg->fairPriority}});
                             };
 
                             try {
@@ -431,7 +504,8 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
                                 bool highWot = false;
                                 auto authIt = rsctx.connIdToAuthStatus.find(msg->connId);
                                 if (authIt != rsctx.connIdToAuthStatus.end() && authIt->second.highWot) highWot = true;
-                                ingesterProcessNegentropy(txn, msg->connId, arr, highWot);
+                                auto id = identityFor(msg->connId, msg->ipAddr);
+                                ingesterProcessNegentropy(txn, msg->connId, arr, highWot, std::move(id.key), id.priority);
                             } catch (std::exception &e) {
                                 rejectNeg(std::string("negentropy error: ") + e.what());
                             }
@@ -460,9 +534,8 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
 
                 rsctx.connIdToAuthStatus.erase(connId);
 
-                tpWriter.dispatch(connId, MsgWriter{MsgWriter::CloseConn{connId}});
-                tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::CloseConn{connId}});
-                tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::CloseConn{connId}});
+                tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::CloseConn{connId, msg->fairKey, msg->fairPriority}});
+                tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::CloseConn{connId, msg->fairKey, msg->fairPriority}});
             }
 
             if (writerMsgs.size() >= 200 || std::chrono::steady_clock::now() - lastWriterDispatch >= std::chrono::milliseconds(50)) {
@@ -471,6 +544,7 @@ void RelayServer::runIngester(ThreadPool<MsgIngester>::Thread &thr) {
         }
 
         flushWriterMsgs();
+        txn.abort();
     }
 }
 
@@ -586,7 +660,7 @@ void RelayServer::ingesterProcessEvent(lmdb::txn &txn, RelayServerCtx &rsctx, ui
     output.emplace_back(MsgWriter{MsgWriter::AddEvent{connId, std::move(ipAddr), std::move(packedStr), std::move(jsonStr), authedPubkey, std::move(fairKey), fairPriority}});
 }
 
-void RelayServer::ingesterProcessReq(lmdb::txn &txn, RelayServerCtx &rsctx, uint64_t connId, const tao::json::value &arr, bool countOnly, std::string &outSubIdStr) {
+void RelayServer::ingesterProcessReq(lmdb::txn &txn, RelayServerCtx &rsctx, uint64_t connId, const tao::json::value &arr, bool countOnly, std::string &outSubIdStr, std::string fairKey, uint8_t fairPriority) {
     if (arr.get_array().size() < 2 + 1) throw herr("arr too small");
     outSubIdStr = jsonGetString(arr[1], "subscription id was not a string");
     if (arr.get_array().size() > 2 + cfg().relay__maxReqFilterSize) throw herr("arr too big");
@@ -610,14 +684,16 @@ void RelayServer::ingesterProcessReq(lmdb::txn &txn, RelayServerCtx &rsctx, uint
     }
 
     Subscription sub(connId, outSubIdStr, std::move(filterGroup), countOnly);
+    sub.fairKey = std::move(fairKey);
+    sub.fairPriority = fairPriority;
 
     tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::NewSub{std::move(sub)}});
 }
 
-void RelayServer::ingesterProcessClose(lmdb::txn &txn, uint64_t connId, const tao::json::value &arr) {
+void RelayServer::ingesterProcessClose(lmdb::txn &txn, uint64_t connId, const tao::json::value &arr, std::string fairKey, uint8_t fairPriority) {
     if (arr.get_array().size() != 2) throw herr("arr too small/big");
 
-    tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::RemoveSub{connId, SubId(jsonGetString(arr[1], "CLOSE subscription id was not a string"))}});
+    tpReqWorker.dispatch(connId, MsgReqWorker{MsgReqWorker::RemoveSub{connId, SubId(jsonGetString(arr[1], "CLOSE subscription id was not a string")), {}, std::move(fairKey), fairPriority}});
 }
 
 void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, const tao::json::value &eventJson) {
@@ -671,27 +747,41 @@ void RelayServer::ingesterProcessAuth(RelayServerCtx &rsctx, uint64_t connId, co
     }
 
     // set the connection as authenticated with this pubkey
-    as.authed = packed.pubkey();
     auto pubkHex = to_hex(packed.pubkey());
-    as.pubkHex = pubkHex;
     float wotHigh = 0.01f;
     try {
         wotHigh = std::stof(cfg().relay__auth__wotHigh);
     } catch (...) {}
-    as.highWot = wotReader.isHigh(pubkHex, cfg().relay__auth__wotDbPath, wotHigh);
-    if (as.highWot) {
-        as.pubkKey = "pk:" + pubkHex;
-        if (as.highWotState) as.highWotState->setHighWotKey(as.pubkKey);
+    const bool highWot = wotReader.isHigh(pubkHex, cfg().relay__auth__wotDbPath, wotHigh);
+
+    if (highWot) {
+        std::string pubkKey = "pk:" + pubkHex;
+        uint64_t highWotLimit = (uint64_t)cfg().relay__maxConnsPerHighWot;
+        if (highWotLimit == 0) highWotLimit = (uint64_t)cfg().relay__maxConnsPerIP;
+        auto lim = connLimiter.moveToPubkey(connId, pubkKey, highWotLimit);
+        if (!lim.allowed) {
+            PrometheusMetrics::getInstance().connLimitHighWotRejects.fetch_add(1, std::memory_order_relaxed);
+            LI << "[" << connId << "] Conn limit per-high-WoT-pubkey: pk=" << pubkHex << " count=" << lim.count;
+            closeConn(connId, "too many connections for this pubkey");
+            return;
+        }
+        as.highWot = true;
+        as.pubkKey = std::move(pubkKey);
     } else {
+        as.highWot = false;
         as.pubkKey.clear();
     }
+
+    as.authed = packed.pubkey();
+    as.pubkHex = pubkHex;
+    if (as.highWot && as.highWotState) as.highWotState->setHighWotKey(as.pubkKey);
     PrometheusMetrics::getInstance().authSuccess.fetch_add(1, std::memory_order_relaxed);
 
     LI << "[" << connId << "] AUTHed as " << pubkHex << " highWot=" << (as.highWot ? 1 : 0);
     sendOKResponse(connId, to_hex(packed.id()), true, "successfully authenticated");
 }
 
-void RelayServer::ingesterProcessNegentropy(lmdb::txn &txn, uint64_t connId, const tao::json::value &arr, bool highWot) {
+void RelayServer::ingesterProcessNegentropy(lmdb::txn &txn, uint64_t connId, const tao::json::value &arr, bool highWot, std::string fairKey, uint8_t fairPriority) {
     const auto &vals = arr.get_array();
 
     if (vals.size() < 2) throw herr("negentropy query missing elements");
@@ -717,6 +807,8 @@ void RelayServer::ingesterProcessNegentropy(lmdb::txn &txn, uint64_t connId, con
 
         NostrFilterGroup filter = NostrFilterGroup::unwrapped(filterJson, maxFilterLimit);
         Subscription sub(connId, subscriptionStr, std::move(filter));
+        sub.fairKey = fairKey;
+        sub.fairPriority = fairPriority;
 
         filterJson.get_object().erase("since");
         filterJson.get_object().erase("until");
@@ -724,14 +816,14 @@ void RelayServer::ingesterProcessNegentropy(lmdb::txn &txn, uint64_t connId, con
 
         std::string negPayload = from_hex(jsonGetString(vals[3], "negentropy payload not a string"));
 
-        tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::NegOpen{std::move(sub), std::move(filterStr), std::move(negPayload), highWot, maxSyncEvents}});
+        tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::NegOpen{std::move(sub), std::move(filterStr), std::move(negPayload), highWot, maxSyncEvents, std::move(fairKey), fairPriority}});
     } else if (cmd == "NEG-MSG") {
         if (vals.size() < 3) throw herr("negentropy message missing elements");
 
         std::string negPayload = from_hex(jsonGetString(vals[2], "negentropy payload not a string"));
-        tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::NegMsg{connId, SubId(subscriptionStr), std::move(negPayload)}});
+        tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::NegMsg{connId, SubId(subscriptionStr), std::move(negPayload), std::move(fairKey), fairPriority}});
     } else if (cmd == "NEG-CLOSE") {
-        tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::NegClose{connId, SubId(subscriptionStr)}});
+        tpNegentropy.dispatch(connId, MsgNegentropy{MsgNegentropy::NegClose{connId, SubId(subscriptionStr), {}, std::move(fairKey), fairPriority}});
     } else {
         throw herr("unknown command");
     }

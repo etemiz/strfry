@@ -56,6 +56,8 @@ struct Subscription : NonCopyable {
     SubId subId;
     NostrFilterGroup filterGroup;
     bool countOnly;
+    std::string fairKey;
+    uint8_t fairPriority = 1;
 
     // State
 

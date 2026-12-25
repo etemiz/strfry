@@ -88,7 +88,11 @@ void RelayServer::run() {
 
     configFileChangeWatcher.run([&](){
         try {
+            const bool wasNegentropyEnabled = cfg().relay__negentropy__enabled;
             loadConfig(configFile);
+            if (wasNegentropyEnabled && !cfg().relay__negentropy__enabled) {
+                tpNegentropy.dispatchToAll([]{ return MsgNegentropy{MsgNegentropy::Disable{}}; });
+            }
             checkConfig();
         } catch (std::exception &e) {
             LE << "Error parsing config file, continuing with previous config: " << e.what();
