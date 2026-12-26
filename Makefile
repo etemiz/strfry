@@ -60,3 +60,10 @@ test-conn-limiter: build/conn_limiter_tests
 
 build/conn_limiter_tests: test/ConnLimiterTests.cpp src/apps/relay/ConnLimiter.h
 	$(CXX) $(CXXFLAGS) $(INCS) $< -o $@ -pthread
+
+.PHONY: test-thread-pool
+test-thread-pool: build/thread_pool_tests
+	build/thread_pool_tests
+
+build/thread_pool_tests: test/ThreadPoolTests.cpp src/ThreadPool.h
+	$(CXX) $(CXXFLAGS) $(INCS) $< -o $@ -pthread

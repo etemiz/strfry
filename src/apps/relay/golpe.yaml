@@ -126,6 +126,16 @@ config:
     desc: "Number of seconds to wait for a plugin to respond"
     default: 10
 
+  - name: relay__writeFlush__maxEvents
+    desc: "Maximum accepted events buffered before forcing a writer LMDB commit"
+    default: 64
+  - name: relay__writeFlush__intervalMs
+    desc: "Maximum time in milliseconds between writer flushes when the writer queue is busy (legacy mode)"
+    default: 100
+  - name: relay__writeFlush__batchWindowMs
+    desc: "Writer batch window in milliseconds from the first accepted event (0 = legacy immediate flush when the queue empties; >0 = wait up to this long to batch more events)"
+    default: 0
+
   - name: relay__compression__enabled
     desc: "Use permessage-deflate compression if supported by client. Reduces bandwidth, but slight increase in CPU"
     default: true

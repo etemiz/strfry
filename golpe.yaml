@@ -132,6 +132,10 @@ config:
     desc: "Disables synchronous LMDB commits (MDB_NOSYNC). Faster commits but recent events may be lost or the DB may be corrupted on a host crash."
     default: false
     noReload: true
+  - name: dbParams__noMetaSync
+    desc: "Skips fsyncing the LMDB meta page (MDB_NOMETASYNC). Faster commits; recent transactions may be lost on host crash but the DB stays valid."
+    default: false
+    noReload: true
 
   - name: events__maxEventSize
     desc: "Maximum size of normalised JSON, in bytes"

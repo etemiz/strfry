@@ -100,6 +100,7 @@ lmdb::dbi negentropyDbi;
 
 void onAppStartup(lmdb::txn &txn, const std::string &cmd) {
     if (cfg().dbParams__noSync) env.lmdb_env.set_flags(MDB_NOSYNC, true);
+    if (cfg().dbParams__noMetaSync) env.lmdb_env.set_flags(MDB_NOMETASYNC, true);
 
     dbCheck(txn, cmd);
 

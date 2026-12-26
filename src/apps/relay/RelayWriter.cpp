@@ -6,11 +6,10 @@
 #include <algorithm>
 #include <chrono>
 #include <deque>
+#include <thread>
 
 
 namespace {
-constexpr std::size_t kWriteFlushMaxEvents = 64;
-constexpr auto kWriteFlushInterval = std::chrono::milliseconds(100);
 using HistTimer = PrometheusMetrics::HistTimer;
 }
 
@@ -30,6 +29,19 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
     std::deque<MsgWriter> acceptedMsgs;
     std::vector<EventToWrite> newEvents;
     auto lastFlush = std::chrono::steady_clock::now();
+    auto batchStarted = std::chrono::steady_clock::now();
+
+    auto maxFlushEvents = [&]() -> std::size_t {
+        uint64_t n = cfg().relay__writeFlush__maxEvents;
+        return static_cast<std::size_t>(n ? n : 1);
+    };
+    auto flushInterval = [&]() -> std::chrono::milliseconds {
+        uint64_t ms = cfg().relay__writeFlush__intervalMs;
+        return std::chrono::milliseconds(ms ? ms : 1);
+    };
+    auto batchWindow = [&]() -> std::chrono::milliseconds {
+        return std::chrono::milliseconds(cfg().relay__writeFlush__batchWindowMs);
+    };
 
     auto flushEvents = [&]() {
             if (newEvents.empty()) return;
@@ -58,6 +70,10 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                 newEvents.clear();
                 return;
             }
+
+            pm.writerFlushMsgsLast.store(newEvents.size());
+            pm.writerFlushMsgsTotal.fetch_add(newEvents.size(), std::memory_order_relaxed);
+            pm.writerFlushesTotal.fetch_add(1, std::memory_order_relaxed);
 
             // Apply RAM operations only after the LMDB commit. writeEvents() has
             // already performed the normal duplicate and deletion-tombstone checks.
@@ -261,13 +277,42 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
                 lastNegentropyEnabled = negentropyEnabled;
             }
 
+            auto idleBatchMs = batchWindow();
+
             if (fairQueue.empty()) {
-                if (!newEvents.empty()) {
-                    flushEvents();
-                    acceptedMsgs.clear();
-                    lastFlush = std::chrono::steady_clock::now();
+                if (idleBatchMs.count() == 0) {
+                    if (!newEvents.empty()) {
+                        flushEvents();
+                        acceptedMsgs.clear();
+                        lastFlush = std::chrono::steady_clock::now();
+                    }
+                    drainInbox(true);
+                } else {
+                    drainInbox(false);
+                    if (fairQueue.empty()) {
+                        if (!newEvents.empty()) {
+                            auto now = std::chrono::steady_clock::now();
+                            if (newEvents.size() >= maxFlushEvents() || now - batchStarted >= idleBatchMs) {
+                                flushEvents();
+                                acceptedMsgs.clear();
+                                lastFlush = now;
+                                continue;
+                            }
+                            auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                batchStarted + idleBatchMs - now);
+                            if (remaining.count() <= 0) {
+                                flushEvents();
+                                acceptedMsgs.clear();
+                                lastFlush = now;
+                                continue;
+                            }
+                            std::this_thread::sleep_for(std::min(remaining, std::chrono::milliseconds(5)));
+                            continue;
+                        }
+                        drainInbox(true);
+                        if (fairQueue.empty()) continue;
+                    }
                 }
-                drainInbox(true);
             } else {
                 drainInbox(false);
             }
@@ -288,6 +333,7 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
             }();
 
             if (res == PluginEventSifterResult::Accept) {
+                if (newEvents.empty()) batchStarted = std::chrono::steady_clock::now();
                 acceptedMsgs.emplace_back(std::move(currentMsg));
                 auto *kept = std::get_if<MsgWriter::AddEvent>(&acceptedMsgs.back().msg);
                 newEvents.emplace_back(std::move(kept->packedStr), std::move(kept->jsonStr), kept);
@@ -304,7 +350,15 @@ void RelayServer::runWriter(ThreadPool<MsgWriter>::Thread &thr) {
 
             if (!newEvents.empty()) {
                 auto flushNow = std::chrono::steady_clock::now();
-                if (newEvents.size() >= kWriteFlushMaxEvents || flushNow - lastFlush >= kWriteFlushInterval) {
+                bool due = newEvents.size() >= maxFlushEvents();
+                if (!due) {
+                    if (idleBatchMs.count() == 0) {
+                        due = flushNow - lastFlush >= flushInterval();
+                    } else {
+                        due = flushNow - batchStarted >= idleBatchMs;
+                    }
+                }
+                if (due) {
                     flushEvents();
                     acceptedMsgs.clear();
                     lastFlush = std::chrono::steady_clock::now();

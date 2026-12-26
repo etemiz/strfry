@@ -380,3 +380,52 @@ To chat with the strfry devs and community, please [join our telegram chat](http
 strfry © 2023-2026 Doug Hoyte and contributors.
 
 GPLv3 license. See the LICENSE file.
+
+
+
+## Our Fork (f512) vs Upstream
+
+This branch is a production-focused fork of strfry 1.1.3, used on our relays.
+Main improvements over upstream:
+
+- **RAM ephemeral store**: kinds 20000-29999 stay in a process-local bounded
+  store instead of LMDB, with TTL/eviction, pinned REQ snapshots, a short-lived
+  handoff journal, and tag indexes (`d`/`t`/`q`/`a` plus author and `e`/`p`/`E`/`P`).
+  Legacy LMDB export, sync, and negentropy paths keep working. This removes disk
+  write amplification for ephemeral traffic and bounds memory use.
+- **Fair scheduling**: weighted fair queues on both the read and write paths,
+  keyed by source IP (or by pubkey for high-WoT AUTH), with per-key FIFO
+  ordering, light/heavy query classes, writer admission control, and a shared
+  DB watcher. One noisy connection gets one share instead of N shares.
+- **Identity-aware limits**: optional NIP-42 AUTH with a read-only WoT DB lookup.
+  High-WoT pubkeys get npub-keyed REQ/COUNT, EVENT, NEG, and WebSocket
+  connection limits (with optional higher caps); low-WoT and unauthenticated
+  clients stay IP-keyed. All limits are configurable and hot-reloadable.
+- **Flood hardening**: config-gated per-IP/global EVENT and REQ/COUNT rate
+  limits enforced before JSON parsing and before the writer, bounded WebSocket
+  outbox and fanout ticks, slow-reader connection limits, negentropy rate
+  limits and low-WoT sync ceilings, bounded ephemeral captures/journal/in-flight
+  deliveries, and old-kind acceptance windows.
+- **Observability and fixes**: Prometheus histograms for writer/plugin/LMDB
+  commit and ingester parse/verify timings, writer batch stats, and connection/
+  auth/limit metrics; fixes for write quota accounting, per-key rate-limit
+  buckets, WebSocket outbox wakeups, duplicate AUTH, and fanout bounds.
+- **Lower disk I/O options**: `dbParams.noSync` / `dbParams.noMetaSync` for
+  LMDB commit modes, and `relay.writeFlush.{maxEvents,intervalMs,batchWindowMs}`
+  to batch accepted events into fewer LMDB writes with flush-size metrics.
+
+Why this is a good direction: public relays see mixed legitimate traffic,
+bursts, and abuse from shared IPs. Instead of treating every connection equally
+with global FIFOs and IP-only caps, these changes isolate load per peer identity
+(IP for anonymous/low-WoT, pubkey for high-WoT), keep the write path bounded,
+and keep the relay responsive during floods while still serving trusted users.
+
+Supplementary tools used with this fork:
+
+- [relay-ops](https://github.com/etemiz/relay-ops): our relay defense stack
+  (warden write-policy plugin, discernd, mux, bansuite, sim). Warden provides
+  the event verdicts and WoT-gated limits that pair with this fork's
+  identity-aware caps.
+- [wot](https://github.com/etemiz/wot): web-of-trust builder that produces the
+  `wot-db` LMDB read by this fork's NIP-42 high-WoT classification and by
+  warden.

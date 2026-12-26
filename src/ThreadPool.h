@@ -5,7 +5,7 @@
 
 template <typename M>
 struct ThreadPool {
-    uint64_t numThreads;
+    uint64_t numThreads = 0;
 
     struct Thread {
         uint64_t id;
@@ -24,6 +24,14 @@ struct ThreadPool {
 
         numThreads = numThreads_;
 
+        // Callbacks can dispatch to other threads immediately. Construct all
+        // inboxes before starting any callback, including file watchers that
+        // may broadcast while init() is still launching threads.
+        for (size_t i = 0; i < numThreads; i++) {
+            pool.emplace_back();
+            pool.back().id = i;
+        }
+
         for (size_t i = 0; i < numThreads; i++) {
             std::string myName = name;
             if (numThreads != 1) {
@@ -31,10 +39,8 @@ struct ThreadPool {
                 myName += std::to_string(i);
             }
 
-            pool.emplace_back();
-            auto &t = pool.back();
+            auto &t = pool[i];
 
-            t.id = i;
             t.thread = std::thread([&t, cb, myName]() {
                 setThreadName(myName.c_str());
                 cb(t);
@@ -57,8 +63,8 @@ struct ThreadPool {
     }
 
     void join() {
-        for (size_t i = 0; i < numThreads; i++) {
-            pool[i].thread.join();
+        for (auto &t : pool) {
+            if (t.thread.joinable()) t.thread.join();
         }
     }
 };

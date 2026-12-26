@@ -158,6 +158,9 @@ public:
     std::atomic<uint64_t> writerBatchMsgsLast{0};
     std::atomic<uint64_t> writerBatchMsgsTotal{0};
     std::atomic<uint64_t> writerBatchesTotal{0};
+    std::atomic<uint64_t> writerFlushMsgsLast{0};
+    std::atomic<uint64_t> writerFlushMsgsTotal{0};
+    std::atomic<uint64_t> writerFlushesTotal{0};
 
 
     // Generate Prometheus text format output
@@ -260,6 +263,15 @@ public:
         out << "# HELP nostr_writer_batches_total Writer pop_all() batches\n";
         out << "# TYPE nostr_writer_batches_total counter\n";
         out << "nostr_writer_batches_total " << writerBatchesTotal.load() << "\n";
+        out << "# HELP nostr_writer_flush_msgs_last Accepted messages in the last writer LMDB flush\n";
+        out << "# TYPE nostr_writer_flush_msgs_last gauge\n";
+        out << "nostr_writer_flush_msgs_last " << writerFlushMsgsLast.load() << "\n";
+        out << "# HELP nostr_writer_flush_msgs_total Accepted messages committed by writer flushes\n";
+        out << "# TYPE nostr_writer_flush_msgs_total counter\n";
+        out << "nostr_writer_flush_msgs_total " << writerFlushMsgsTotal.load() << "\n";
+        out << "# HELP nostr_writer_flushes_total Writer LMDB flushes\n";
+        out << "# TYPE nostr_writer_flushes_total counter\n";
+        out << "nostr_writer_flushes_total " << writerFlushesTotal.load() << "\n";
 
         return out.str();
     }
